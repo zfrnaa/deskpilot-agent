@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"time"
 
@@ -131,7 +132,10 @@ func main() {
 	// Launch native Win32 system tray
 	callbacks := tray.TrayCallbacks{
 		OnOpenDashboard: func() {
-			_ = runner.RunDeskPilotInteractive(projectRoot, "--tui")
+			tuiExe := filepath.Join(projectRoot, "deskpilot-tui.exe")
+			cmd := exec.Command("cmd", "/c", "start", "", tuiExe)
+			cmd.Dir = projectRoot
+			_ = cmd.Start()
 		},
 		OnClearRAM: func() {
 			go func() {
