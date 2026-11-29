@@ -1,0 +1,1593 @@
+package tui
+
+import (
+	"context"
+	"fmt"
+	"os/exec"
+	"strings"
+	"time"
+
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
+
+	"deskpilot/internal/agents"
+	"deskpilot/internal/boot"
+	"deskpilot/internal/config"
+	"deskpilot/internal/voice"
+)
+
+type tempDoneMsg boot.TempCleanResult
+type calendarDoneMsg boot.CalendarResult
+type systemCareDoneMsg boot.SystemCareResult
+type wingetDoneMsg boot.WingetResult
+type newsDoneMsg boot.NewsResult
+type voiceDoneMsg struct {
+	engine string
+	err    error
+}
+type screenshotsDoneMsg agents.ScreenshotResult
+type downloadsDoneMsg agents.DownloadsResult
+type bookmarkDoneMsg agents.BookmarkAuditResult
+type readLaterDoneMsg agents.ReadLaterResult
+type pkgDetailMsg boot.PackageDetail
+type pkgUpgradeDoneMsg struct {
+	id        string
+	name      string
+	err       error
+	remaining []boot.PackageUpdate
+}
+type tickMsg time.Time
+
+var spinnerFrames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
+
+// 5-row block-art masks matching DeskPilot's Python TUI wordmark.
+var wordmarkLetters = map[rune][]string{
+	'D': {"████ ", "█   █", "█   █", "█   █", "████ "},
+	'E': {"█████", "█    ", "████ ", "█    ", "█████"},
+	'S': {"█████", "█    ", "█████", "    █", "█████"},
+	'K': {"█   █", "█  █ ", "███  ", "█  █ ", "█   █"},
+	'P': {"████ ", "█   █", "████ ", "█    ", "█    "},
+	'I': {"█████", "  █  ", "  █  ", "  █  ", "█████"},
+	'L': {"█    ", "█    ", "█    ", "█    ", "█████"},
+	'O': {"█████", "█   █", "█   █", "█   █", "█████"},
+	'T': {"█████", "  █  ", "  █  ", "  █  ", "  █  "},
+}
+
+// Warm Yellow -> Orange -> Coral gradient stops matching DASHBOARD_CSS.
+var wordmarkGradient = []string{
+	"#ffea79", "#ffd166", "#ffb357", "#f69d50", "#f4845f",
+	"#f26a5b", "#ef5350", "#f47067", "#ff8a65",
+}
+
+type Model struct {
+	cfg        *config.Config
+	configPath string
+	dryRun     bool
+	width      int
+	height     int
+
+	spinIdx         int
+	tempLoading     bool
+	calendarLoading bool
+	wingetLoading   bool
+	newsLoading     bool
+
+	tempRes     boot.TempCleanResult
+	calendarRes boot.CalendarResult
+	wingetRes   boot.WingetResult
+	newsRes     boot.NewsResult
+
+	voiceStatus      string
+	agentStatus      string
+	systemCareBusy   bool
+	systemCareDone   bool
+	systemCareRes    boot.SystemCareResult
+	screenshotsBusy  bool
+	screenshotsDone  bool
+	screenshotsRes   agents.ScreenshotResult
+	downloadsBusy    bool
+	downloadsDone    bool
+	downloadsRes     agents.DownloadsResult
+	bookmarksBusy    bool
+	bookmarksDone    bool
+	bookmarksRes     agents.BookmarkAuditResult
+	readLaterBusy    bool
+	readLaterDone    bool
+	readLaterRes     agents.ReadLaterResult
+	langsmithActive  bool
+	now              time.Time
+
+	focusedCard    int // 0 = News, 1 = Today's Agenda, 2 = Package Updates
+	newsScroll     int
+	calendarScroll int
+	wingetScroll   int
+
+	showPkgModal      bool
+	pkgSelected       int
+	pkgDetails        map[string]boot.PackageDetail
+	pkgDetailLoading  map[string]bool
+	pkgUpgrading      bool
+	pkgUpgradeTotal   int
+	pkgUpgradeDone    int
+	pkgUpgradeCurrent string
+	pkgUpgradeStatus  string
+	pkgUpgradedAny    bool
+
+	showReadLaterModal bool
+	readLaterSelected  int
+
+	showPalette     bool
+	paletteQuery    string
+	paletteSelected int
+}
+
+type paletteCmd struct {
+	Key   string
+	Title string
+	Desc  string
+}
+
+var allPaletteCommands = []paletteCmd{
+	{Key: "u", Title: "Winget Package Inspector & Upgrader", Desc: "Inspect changelogs and upgrade packages"},
+	{Key: "c", Title: "3-in-1 SystemCare Deep Clean", Desc: "Clean dev caches (npm, pip, uv) & dumps"},
+	{Key: "1", Title: "Smart Screenshot Sorter", Desc: "Classify & organize screenshots semantically"},
+	{Key: "2", Title: "Downloads Hygiene", Desc: "Categorize top-level Downloads & flag stale files"},
+	{Key: "3", Title: "Browser Bookmark Auditor", Desc: "Auto-detect installed browsers & audit duplicates"},
+	{Key: "4", Title: "Notion Read-Later Digest", Desc: "Browse Notion Read-Later & open Today's Pick"},
+	{Key: "v", Title: "Speak Today's Briefing (Piper)", Desc: "Read hygiene, agenda & headlines aloud"},
+	{Key: "r", Title: "Refresh All Boot Tasks", Desc: "Re-run hygiene, calendar, winget & news"},
+}
+
+func NewModel(cfg *config.Config, configPath string, dryRun, langsmithActive bool) Model {
+	return Model{
+		cfg:              cfg,
+		configPath:       configPath,
+		dryRun:           dryRun,
+		langsmithActive:  langsmithActive,
+		width:            120,
+		height:           36,
+		tempLoading:      true,
+		calendarLoading:  true,
+		wingetLoading:    true,
+		newsLoading:      true,
+		now:              time.Now(),
+		pkgDetails:       make(map[string]boot.PackageDetail),
+		pkgDetailLoading: make(map[string]bool),
+	}
+}
+
+func tickCmd() tea.Cmd {
+	return tea.Tick(100*time.Millisecond, func(t time.Time) tea.Msg {
+		return tickMsg(t)
+	})
+}
+
+func (m Model) Init() tea.Cmd {
+	return tea.Batch(
+		tickCmd(),
+		m.runTempCmd(),
+		m.runCalendarCmd(),
+		m.runWingetCmd(),
+		m.runNewsCmd(),
+	)
+}
+
+func (m Model) runCalendarCmd() tea.Cmd {
+	cfg := m.cfg.Calendar
+	return func() tea.Msg {
+		return calendarDoneMsg(boot.RunCalendarAgenda(cfg))
+	}
+}
+
+func (m Model) runSystemCareCmd() tea.Cmd {
+	dryRun := m.dryRun
+	return func() tea.Msg {
+		return systemCareDoneMsg(boot.RunSystemCareDeepClean(context.Background(), dryRun))
+	}
+}
+
+func (m Model) runScreenshotsCmd() tea.Cmd {
+	cfg := m.cfg.Screenshots
+	dryRun := m.dryRun
+	return func() tea.Msg {
+		return screenshotsDoneMsg(agents.RunScreenshotSorter(context.Background(), cfg, dryRun))
+	}
+}
+
+func (m Model) runBookmarksCmd() tea.Cmd {
+	return func() tea.Msg {
+		return bookmarkDoneMsg(agents.RunBookmarkAudit(context.Background()))
+	}
+}
+
+func (m Model) runReadLaterCmd() tea.Cmd {
+	cfg := m.cfg.Notion
+	return func() tea.Msg {
+		return readLaterDoneMsg(agents.RunReadLaterDigest(context.Background(), cfg))
+	}
+}
+
+func (m Model) runTempCmd() tea.Cmd {
+	cfg := m.cfg.TempCleaner
+	dryRun := m.dryRun
+	return func() tea.Msg {
+		return tempDoneMsg(boot.RunTempCleaner(cfg, dryRun))
+	}
+}
+
+func (m Model) runWingetCmd() tea.Cmd {
+	cfg := m.cfg.Winget
+	return func() tea.Msg {
+		return wingetDoneMsg(boot.RunWingetCheck(cfg))
+	}
+}
+
+func (m Model) runNewsCmd() tea.Cmd {
+	cfg := m.cfg.News
+	return func() tea.Msg {
+		return newsDoneMsg(boot.RunNewsDigest(cfg))
+	}
+}
+
+func (m Model) speakBriefingCmd() tea.Cmd {
+	cfg := m.cfg.Voice
+	var parts []string
+	parts = append(parts, fmt.Sprintf(
+		"DeskPilot today's briefing. %d temporary files processed, freeing %s. %d software updates available.",
+		m.tempRes.FilesRemoved,
+		boot.FormatBytes(m.tempRes.BytesFreed),
+		len(m.wingetRes.Updates),
+	))
+
+	if len(m.calendarRes.Events) > 0 {
+		parts = append(parts, fmt.Sprintf("You have %d events on today's schedule.", len(m.calendarRes.Events)))
+		for i, ev := range m.calendarRes.Events {
+			if i >= 3 {
+				break
+			}
+			parts = append(parts, fmt.Sprintf("At %s, %s.", ev.Start, ev.Summary))
+		}
+	} else if m.calendarRes.Err == nil && m.calendarRes.Notice == "" {
+		parts = append(parts, "Your schedule is clear today.")
+	}
+
+	if len(m.newsRes.Items) > 0 {
+		parts = append(parts, "Here are today's top headlines.")
+		for _, item := range m.newsRes.Items {
+			title := item.Title
+			if idx := strings.LastIndex(title, " - "); idx > 0 {
+				title = strings.TrimSpace(title[:idx])
+			}
+			parts = append(parts, fmt.Sprintf("%s: %s.", item.Topic, title))
+		}
+	}
+
+	summary := strings.Join(parts, " ")
+	return func() tea.Msg {
+		engine, err := voice.Speak(cfg, summary)
+		return voiceDoneMsg{engine: engine, err: err}
+	}
+}
+
+func (m Model) runDownloadsCmd() tea.Cmd {
+	cfg := m.cfg.Downloads
+	dryRun := m.dryRun
+	return func() tea.Msg {
+		return downloadsDoneMsg(agents.RunDownloadsHygiene(context.Background(), cfg, dryRun))
+	}
+}
+
+func fetchPkgDetailCmd(pkgID string) tea.Cmd {
+	return func() tea.Msg {
+		return pkgDetailMsg(boot.FetchPackageDetail(pkgID))
+	}
+}
+
+func upgradePkgCmd(pkg boot.PackageUpdate, remaining []boot.PackageUpdate) tea.Cmd {
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		defer cancel()
+		err := boot.RunPackageUpgrade(ctx, pkg.ID)
+		return pkgUpgradeDoneMsg{
+			id:        pkg.ID,
+			name:      pkg.Name,
+			err:       err,
+			remaining: remaining,
+		}
+	}
+}
+
+func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		m.width = msg.Width
+		m.height = msg.Height
+	case tickMsg:
+		m.now = time.Time(msg)
+		m.spinIdx = (m.spinIdx + 1) % len(spinnerFrames)
+		if m.tempLoading || m.calendarLoading || m.wingetLoading || m.newsLoading || m.screenshotsBusy || m.downloadsBusy || m.systemCareBusy || m.bookmarksBusy || m.readLaterBusy || m.pkgUpgrading || len(m.pkgDetailLoading) > 0 {
+			return m, tickCmd()
+		}
+	case screenshotsDoneMsg:
+		m.screenshotsBusy = false
+		m.screenshotsDone = true
+		m.screenshotsRes = agents.ScreenshotResult(msg)
+		if m.screenshotsRes.Err != nil {
+			m.agentStatus = "Screenshots error: " + m.screenshotsRes.Err.Error()
+		} else if m.screenshotsRes.DryRun {
+			m.agentStatus = fmt.Sprintf("Screenshots: %d found (%s) [dry-run]", m.screenshotsRes.TotalFound, m.screenshotsRes.Provider)
+		} else {
+			m.agentStatus = fmt.Sprintf("Screenshots: organized %d/%d (%s)", m.screenshotsRes.Organized, m.screenshotsRes.TotalFound, m.screenshotsRes.Provider)
+		}
+	case readLaterDoneMsg:
+		m.readLaterBusy = false
+		m.readLaterDone = true
+		m.readLaterRes = agents.ReadLaterResult(msg)
+		if m.readLaterRes.Err != nil {
+			m.agentStatus = "Read-Later error: " + m.readLaterRes.Err.Error()
+		} else if m.readLaterRes.Notice != "" {
+			m.agentStatus = "Read-Later: " + m.readLaterRes.Notice
+		} else if m.readLaterRes.TodaysPick != nil {
+			m.agentStatus = fmt.Sprintf("Today's Pick (%d items): %s", len(m.readLaterRes.Items), truncate(m.readLaterRes.TodaysPick.Title, 40))
+		} else {
+			m.agentStatus = "Read-Later: 0 unread items"
+		}
+	case calendarDoneMsg:
+		m.calendarLoading = false
+		m.calendarRes = boot.CalendarResult(msg)
+	case systemCareDoneMsg:
+		m.systemCareBusy = false
+		m.systemCareDone = true
+		m.systemCareRes = boot.SystemCareResult(msg)
+		verb := "Cleaned"
+		if m.systemCareRes.DryRun {
+			verb = "Eligible"
+		}
+		m.agentStatus = fmt.Sprintf("SystemCare: %s %d files (%s)",
+			verb, m.systemCareRes.FilesCleaned, boot.FormatBytes(m.systemCareRes.BytesFreed))
+	case bookmarkDoneMsg:
+		m.bookmarksBusy = false
+		m.bookmarksDone = true
+		m.bookmarksRes = agents.BookmarkAuditResult(msg)
+		var names []string
+		for _, b := range m.bookmarksRes.Browsers {
+			names = append(names, fmt.Sprintf("%s:%d", b.Browser, b.Total))
+		}
+		if len(names) == 0 {
+			m.agentStatus = "Bookmarks: no supported browsers detected"
+		} else {
+			m.agentStatus = fmt.Sprintf("Bookmarks [%s] • %d dupes", strings.Join(names, ", "), m.bookmarksRes.TotalDuplicates)
+		}
+	case pkgDetailMsg:
+		d := boot.PackageDetail(msg)
+		delete(m.pkgDetailLoading, d.ID)
+		m.pkgDetails[d.ID] = d
+	case pkgUpgradeDoneMsg:
+		m.pkgUpgradedAny = true
+		m.pkgUpgradeDone++
+		if msg.err != nil {
+			m.pkgUpgradeStatus = fmt.Sprintf("Failed %s: %v", msg.name, msg.err)
+		} else {
+			m.pkgUpgradeStatus = fmt.Sprintf("✓ Upgraded %s", msg.name)
+			// Immediately remove the upgraded package from the visible list
+			filtered := make([]boot.PackageUpdate, 0, len(m.wingetRes.Updates))
+			for _, u := range m.wingetRes.Updates {
+				if u.ID != msg.id {
+					filtered = append(filtered, u)
+				}
+			}
+			m.wingetRes.Updates = filtered
+			if m.pkgSelected >= len(m.wingetRes.Updates) && m.pkgSelected > 0 {
+				m.pkgSelected = len(m.wingetRes.Updates) - 1
+			}
+		}
+		if len(msg.remaining) > 0 {
+			next := msg.remaining[0]
+			m.pkgUpgradeCurrent = next.Name
+			m.pkgUpgradeStatus = fmt.Sprintf("Upgrading %s (%d/%d)...", next.Name, m.pkgUpgradeDone+1, m.pkgUpgradeTotal)
+			return m, tea.Batch(tickCmd(), upgradePkgCmd(next, msg.remaining[1:]))
+		}
+		// Batch finished: stop upgrading and auto-refetch winget in the background
+		m.pkgUpgrading = false
+		m.pkgUpgradeCurrent = ""
+		m.wingetLoading = true
+		return m, tea.Batch(tickCmd(), m.runWingetCmd(), m.ensureSelectedPkgDetail())
+	case tempDoneMsg:
+		m.tempLoading = false
+		m.tempRes = boot.TempCleanResult(msg)
+	case wingetDoneMsg:
+		m.wingetLoading = false
+		m.wingetRes = boot.WingetResult(msg)
+	case newsDoneMsg:
+		m.newsLoading = false
+		m.newsRes = boot.NewsResult(msg)
+	case downloadsDoneMsg:
+		m.downloadsBusy = false
+		m.downloadsDone = true
+		m.downloadsRes = agents.DownloadsResult(msg)
+		if m.downloadsRes.Err != nil {
+			m.agentStatus = "Downloads error: " + m.downloadsRes.Err.Error()
+		} else if m.downloadsRes.DryRun {
+			m.agentStatus = fmt.Sprintf("Downloads: %d files (%s, %d stale) [dry-run]",
+				m.downloadsRes.TotalFound, boot.FormatBytes(m.downloadsRes.TotalBytes), m.downloadsRes.StaleCount)
+		} else {
+			m.agentStatus = fmt.Sprintf("Downloads: organized %d/%d files (%s)",
+				m.downloadsRes.TotalMoved, m.downloadsRes.TotalFound, boot.FormatBytes(m.downloadsRes.TotalBytes))
+		}
+	case voiceDoneMsg:
+		if msg.err != nil {
+			m.voiceStatus = msg.err.Error()
+		} else {
+			m.voiceStatus = fmt.Sprintf("Today's briefing spoken (%s).", msg.engine)
+		}
+	case tea.MouseMsg:
+		switch msg.Button {
+		case tea.MouseButtonWheelUp:
+			m.scrollFocused(-1)
+		case tea.MouseButtonWheelDown:
+			m.scrollFocused(1)
+		}
+	case tea.KeyMsg:
+		if m.showPalette {
+			filtered := m.filteredPalette()
+			switch msg.String() {
+			case "esc", "ctrl+k":
+				m.showPalette = false
+				m.paletteQuery = ""
+				m.paletteSelected = 0
+				return m, nil
+			case "up", "ctrl+p":
+				if m.paletteSelected > 0 {
+					m.paletteSelected--
+				}
+				return m, nil
+			case "down", "ctrl+n":
+				if m.paletteSelected < len(filtered)-1 {
+					m.paletteSelected++
+				}
+				return m, nil
+			case "backspace":
+				if len(m.paletteQuery) > 0 {
+					r := []rune(m.paletteQuery)
+					m.paletteQuery = string(r[:len(r)-1])
+					m.paletteSelected = 0
+				}
+				return m, nil
+			case "enter":
+				if len(filtered) > 0 && m.paletteSelected < len(filtered) {
+					chosen := filtered[m.paletteSelected].Key
+					m.showPalette = false
+					m.paletteQuery = ""
+					m.paletteSelected = 0
+					return m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(chosen)})
+				}
+				return m, nil
+			default:
+				if len(msg.Runes) > 0 {
+					m.paletteQuery += string(msg.Runes)
+					m.paletteSelected = 0
+				}
+				return m, nil
+			}
+		}
+
+		if m.showReadLaterModal {
+			switch msg.String() {
+			case "esc", "q":
+				m.showReadLaterModal = false
+				return m, nil
+			case "up", "k":
+				if m.readLaterSelected > 0 {
+					m.readLaterSelected--
+				}
+				return m, nil
+			case "down", "j":
+				if m.readLaterSelected < len(m.readLaterRes.Items)-1 {
+					m.readLaterSelected++
+				}
+				return m, nil
+			case "enter", "o":
+				if len(m.readLaterRes.Items) > 0 && m.readLaterSelected < len(m.readLaterRes.Items) {
+					it := m.readLaterRes.Items[m.readLaterSelected]
+					targetURL := it.SourceURL
+					if targetURL == "" {
+						targetURL = it.URL
+					}
+					if targetURL != "" {
+						_ = exec.Command("cmd", "/c", "start", "", targetURL).Start()
+						m.agentStatus = "Opened in browser: " + truncate(it.Title, 38)
+					}
+				}
+				return m, nil
+			}
+			return m, nil
+		}
+
+		if m.showPkgModal {
+			switch msg.String() {
+			case "esc", "q":
+				m.showPkgModal = false
+				if m.pkgUpgradedAny {
+					m.pkgUpgradedAny = false
+					m.wingetLoading = true
+					return m, tea.Batch(tickCmd(), m.runWingetCmd())
+				}
+				return m, nil
+			case "up", "k":
+				if m.pkgSelected > 0 {
+					m.pkgSelected--
+					return m, m.ensureSelectedPkgDetail()
+				}
+				return m, nil
+			case "down", "j":
+				if m.pkgSelected < len(m.wingetRes.Updates)-1 {
+					m.pkgSelected++
+					return m, m.ensureSelectedPkgDetail()
+				}
+				return m, nil
+			case "enter", "u":
+				if !m.pkgUpgrading && len(m.wingetRes.Updates) > 0 && m.pkgSelected < len(m.wingetRes.Updates) {
+					pkg := m.wingetRes.Updates[m.pkgSelected]
+					m.pkgUpgrading = true
+					m.pkgUpgradeTotal = 1
+					m.pkgUpgradeDone = 0
+					m.pkgUpgradeCurrent = pkg.Name
+					m.pkgUpgradeStatus = fmt.Sprintf("Upgrading %s...", pkg.Name)
+					return m, tea.Batch(tickCmd(), upgradePkgCmd(pkg, nil))
+				}
+				return m, nil
+			case "a":
+				if !m.pkgUpgrading && len(m.wingetRes.Updates) > 0 {
+					m.pkgUpgrading = true
+					m.pkgUpgradeTotal = len(m.wingetRes.Updates)
+					m.pkgUpgradeDone = 0
+					first := m.wingetRes.Updates[0]
+					m.pkgUpgradeCurrent = first.Name
+					m.pkgUpgradeStatus = fmt.Sprintf("Upgrading %s (1/%d)...", first.Name, m.pkgUpgradeTotal)
+					return m, tea.Batch(tickCmd(), upgradePkgCmd(first, m.wingetRes.Updates[1:]))
+				}
+				return m, nil
+			}
+			return m, nil
+		}
+
+		switch msg.String() {
+		case "q", "0", "ctrl+c":
+			return m, tea.Quit
+		case "ctrl+k", "/":
+			m.showPalette = true
+			m.paletteQuery = ""
+			m.paletteSelected = 0
+			return m, nil
+		case "u":
+			m.showPkgModal = true
+			m.pkgSelected = 0
+			m.pkgUpgradeStatus = ""
+			return m, m.ensureSelectedPkgDetail()
+		case "enter":
+			if m.focusedCard == 2 {
+				m.showPkgModal = true
+				m.pkgSelected = 0
+				m.pkgUpgradeStatus = ""
+				return m, m.ensureSelectedPkgDetail()
+			}
+		case "tab":
+			m.focusedCard = (m.focusedCard + 1) % 3
+		case "up", "k":
+			m.scrollFocused(-1)
+		case "down", "j":
+			m.scrollFocused(1)
+		case "pgup":
+			m.scrollFocused(-4)
+		case "pgdown":
+			m.scrollFocused(4)
+		case "r":
+			m.tempLoading = true
+			m.calendarLoading = true
+			m.wingetLoading = true
+			m.newsLoading = true
+			m.newsScroll = 0
+			m.wingetScroll = 0
+			m.voiceStatus = ""
+			return m, tea.Batch(tickCmd(), m.runTempCmd(), m.runCalendarCmd(), m.runWingetCmd(), m.runNewsCmd())
+		case "c":
+			if !m.systemCareBusy {
+				m.systemCareBusy = true
+				m.agentStatus = "Running 3-in-1 SystemCare Deep Clean..."
+				return m, tea.Batch(tickCmd(), m.runSystemCareCmd())
+			}
+		case "1":
+			if !m.screenshotsBusy {
+				m.screenshotsBusy = true
+				m.agentStatus = "Running Smart Screenshot Sorter..."
+				return m, tea.Batch(tickCmd(), m.runScreenshotsCmd())
+			}
+		case "2":
+			if !m.downloadsBusy {
+				m.downloadsBusy = true
+				m.agentStatus = "Running Downloads Hygiene..."
+				return m, tea.Batch(tickCmd(), m.runDownloadsCmd())
+			}
+		case "3":
+			if !m.bookmarksBusy {
+				m.bookmarksBusy = true
+				m.agentStatus = "Auditing bookmarks across installed browsers..."
+				return m, tea.Batch(tickCmd(), m.runBookmarksCmd())
+			}
+		case "4":
+			m.showReadLaterModal = true
+			m.readLaterSelected = 0
+			if !m.readLaterBusy && !m.readLaterDone {
+				m.readLaterBusy = true
+				m.agentStatus = "Fetching Notion Read-Later Digest..."
+				return m, tea.Batch(tickCmd(), m.runReadLaterCmd())
+			}
+			return m, nil
+		case "v":
+			m.voiceStatus = "Synthesizing today's briefing via Piper..."
+			return m, m.speakBriefingCmd()
+		}
+	}
+	return m, nil
+}
+
+func (m Model) filteredPalette() []paletteCmd {
+	q := strings.ToLower(strings.TrimSpace(m.paletteQuery))
+	if q == "" {
+		return allPaletteCommands
+	}
+	var out []paletteCmd
+	for _, c := range allPaletteCommands {
+		if strings.Contains(strings.ToLower(c.Title), q) ||
+			strings.Contains(strings.ToLower(c.Desc), q) ||
+			strings.ToLower(c.Key) == q {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+func (m *Model) ensureSelectedPkgDetail() tea.Cmd {
+	if len(m.wingetRes.Updates) == 0 || m.pkgSelected >= len(m.wingetRes.Updates) {
+		return nil
+	}
+	id := m.wingetRes.Updates[m.pkgSelected].ID
+	if _, ok := m.pkgDetails[id]; ok {
+		return nil
+	}
+	if m.pkgDetailLoading[id] {
+		return nil
+	}
+	m.pkgDetailLoading[id] = true
+	return tea.Batch(tickCmd(), fetchPkgDetailCmd(id))
+}
+
+func (m *Model) scrollFocused(delta int) {
+	switch m.focusedCard {
+	case 0:
+		m.newsScroll += delta
+		if m.newsScroll < 0 {
+			m.newsScroll = 0
+		}
+	case 1:
+		m.calendarScroll += delta
+		if m.calendarScroll < 0 {
+			m.calendarScroll = 0
+		}
+	case 2:
+		m.wingetScroll += delta
+		if m.wingetScroll < 0 {
+			m.wingetScroll = 0
+		}
+	}
+}
+
+func renderWordmark(bg lipgloss.Color) string {
+	word := []rune("DESKPILOT")
+	gap := lipgloss.NewStyle().Background(bg).Render(" ")
+	var rows []string
+	for r := 0; r < 5; r++ {
+		var row strings.Builder
+		for i, ch := range word {
+			col := wordmarkGradient[i%len(wordmarkGradient)]
+			st := lipgloss.NewStyle().Foreground(lipgloss.Color(col)).Background(bg).Bold(true)
+			row.WriteString(st.Render(wordmarkLetters[ch][r]))
+			if i < len(word)-1 {
+				row.WriteString(gap)
+			}
+		}
+		rows = append(rows, row.String())
+	}
+	return strings.Join(rows, "\n")
+}
+
+func (m Model) View() string {
+	bgCanvas := lipgloss.Color("#0d1117")
+	bgCard := lipgloss.Color("#151b23")
+	borderCol := lipgloss.Color("#2d333b")
+	gold := lipgloss.Color("#ffea79")
+	orange := lipgloss.Color("#f69d50")
+	blue := lipgloss.Color("#58a6ff")
+	green := lipgloss.Color("#3fb950")
+	purple := lipgloss.Color("#bc8cff")
+	muted := lipgloss.Color("#8b949e")
+	textCol := lipgloss.Color("#e6edf3")
+
+	// Flexible sizing that fits strictly inside m.width x m.height so the header never clips.
+	const (
+		minWidth  = 84
+		minHeight = 24
+	)
+	viewW := m.width
+	if viewW < minWidth {
+		viewW = minWidth
+	}
+	viewH := m.height
+	if viewH < minHeight {
+		viewH = minHeight
+	}
+
+	totalW := viewW - 4
+	// Outer border adds 2 chars to each card; gap between columns is 2 chars.
+	leftW := int(float64(totalW)*0.55) - 2
+	rightW := totalW - leftW - 6
+	if rightW < 34 {
+		rightW = 34
+	}
+
+	// Use compact 1-line gradient DESKPILOT header whenever width OR height is tight.
+	compactHeader := totalW < 88 || viewH < 36
+	headerRows := 5
+	if compactHeader {
+		headerRows = 1
+	}
+
+	// Exact vertical budget for left-border-only panels (0 top/bottom border rows):
+	// headerRows + headerSpacer + bentoTotalH + dockSpacer(1) + dock(1) == viewH.
+	spacerRows := 1
+	if compactHeader {
+		spacerRows = 0
+	}
+	bentoTotalH := viewH - headerRows - spacerRows - 2
+	if bentoTotalH < 16 {
+		bentoTotalH = 16
+	}
+
+	// Right column: 4 panels + 3 gap rows (0 top/bottom borders).
+	rightPanelsAvail := bentoTotalH - 3
+	hygieneH := 3
+	calendarH := 2
+	agentH := 5
+	wingetH := rightPanelsAvail - hygieneH - calendarH - agentH
+	if wingetH < 3 {
+		wingetH = 3
+	}
+	actualRightTotalH := hygieneH + calendarH + wingetH + agentH + 3
+
+	// Left column: 2 panels + 1 gap row; matches actualRightTotalH exactly so ZERO empty space!
+	pipelineH := 2
+	newsH := actualRightTotalH - pipelineH - 1
+	if newsH < 6 {
+		newsH = 6
+	}
+
+	cardSp := lipgloss.NewStyle().Background(bgCard).Render(" ")
+	canvasSp := lipgloss.NewStyle().Background(bgCanvas).Render(" ")
+
+	// OpenCode-inspired tonal panel: subtle elevated surface + crisp left accent bar (no heavy 4-sided box).
+	leftBarBorder := lipgloss.Border{Left: "┃"}
+	cardBase := lipgloss.NewStyle().
+		Border(leftBarBorder, false, false, false, true).
+		BorderForeground(borderCol).
+		BorderBackground(bgCanvas).
+		Background(bgCard).
+		Foreground(textCol).
+		Padding(0, 2)
+
+	titleStyle := lipgloss.NewStyle().Bold(true).Foreground(gold).Background(bgCard)
+	mutedCard := lipgloss.NewStyle().Foreground(muted).Background(bgCard)
+	okCard := lipgloss.NewStyle().Foreground(green).Bold(true).Background(bgCard)
+	warnCard := lipgloss.NewStyle().Foreground(orange).Bold(true).Background(bgCard)
+	textCard := lipgloss.NewStyle().Foreground(textCol).Background(bgCard)
+
+	// --- TOP HEADER (Responsive Wordmark + Meta Block) ---
+	modeLabel := "LIVE"
+	modeColor := green
+	if m.dryRun {
+		modeLabel = "DRY-RUN"
+		modeColor = orange
+	}
+	modePill := lipgloss.NewStyle().
+		Foreground(bgCanvas).
+		Background(modeColor).
+		Bold(true).
+		Padding(0, 1).
+		Render(modeLabel)
+
+	var header string
+	if compactHeader {
+		var compactLogo strings.Builder
+		for i, ch := range []rune("DESKPILOT") {
+			col := wordmarkGradient[i%len(wordmarkGradient)]
+			compactLogo.WriteString(lipgloss.NewStyle().Foreground(lipgloss.Color(col)).Background(bgCanvas).Bold(true).Render(string(ch)))
+		}
+		leftTitle := compactLogo.String() + canvasSp + canvasSp +
+			lipgloss.NewStyle().Foreground(muted).Background(bgCanvas).Render("Command Center")
+		rightMeta := lipgloss.NewStyle().Foreground(muted).Background(bgCanvas).Render(m.now.Format("Mon, 02 Jan 15:04")) +
+			canvasSp + canvasSp + modePill
+		gapW := totalW - lipgloss.Width(leftTitle) - lipgloss.Width(rightMeta)
+		if gapW < 2 {
+			gapW = 2
+		}
+		header = lipgloss.JoinHorizontal(
+			lipgloss.Center,
+			leftTitle,
+			lipgloss.NewStyle().Background(bgCanvas).Width(gapW).Render(""),
+			rightMeta,
+		)
+	} else {
+		logoBlock := renderWordmark(bgCanvas)
+		metaW := totalW - lipgloss.Width(logoBlock) - 2
+		if metaW < 24 {
+			metaW = 24
+		}
+		metaLines := []string{
+			lipgloss.NewStyle().Foreground(gold).Background(bgCanvas).Bold(true).Render("DeskPilot Command Center"),
+			lipgloss.NewStyle().Foreground(muted).Background(bgCanvas).Render(m.now.Format("Mon, 02 Jan 2006  15:04:05")),
+			lipgloss.NewStyle().Background(bgCanvas).Render(""),
+			modePill,
+		}
+		metaBlock := lipgloss.NewStyle().
+			Background(bgCanvas).
+			Align(lipgloss.Right).
+			Width(metaW).
+			Height(5).
+			Render(strings.Join(metaLines, "\n"))
+
+		headerGap := lipgloss.NewStyle().Background(bgCanvas).Width(2).Height(5).Render("")
+		header = lipgloss.JoinHorizontal(lipgloss.Top, logoBlock, headerGap, metaBlock)
+	}
+
+	// --- LEFT COLUMN: 1. Agent Workflow Pipeline ---
+	pillDone := lipgloss.NewStyle().Foreground(bgCanvas).Background(green).Bold(true).Padding(0, 1)
+	pillRun := lipgloss.NewStyle().Foreground(bgCanvas).Background(orange).Bold(true).Padding(0, 1)
+	pillIdle := lipgloss.NewStyle().Foreground(textCol).Background(lipgloss.Color("#21262d")).Padding(0, 1)
+	conn := mutedCard.Render(" ──▶ ")
+	sp := spinnerFrames[m.spinIdx]
+
+	stepTemp := pillDone.Render("✓ Hygiene")
+	if m.tempLoading {
+		stepTemp = pillRun.Render(sp + " Hygiene")
+	}
+	stepWinget := pillDone.Render("✓ Winget")
+	if m.wingetLoading {
+		stepWinget = pillRun.Render(sp + " Winget")
+	}
+	stepNews := pillDone.Render("✓ News")
+	if m.newsLoading {
+		stepNews = pillRun.Render(sp + " News")
+	}
+	stepReady := pillIdle.Render("● Ready")
+	if !m.tempLoading && !m.wingetLoading && !m.newsLoading {
+		stepReady = pillDone.Render("◆ Ready")
+	}
+
+	pipelineContent := titleStyle.Render("◈ AGENT WORKFLOW PIPELINE") + "\n" +
+		stepTemp + conn + stepWinget + conn + stepNews + conn + stepReady
+	pipelineCard := cardBase.Width(leftW).Height(pipelineH).MaxHeight(pipelineH + 2).Render(pipelineContent)
+
+	// --- LEFT COLUMN: 2. Curated Today's News Briefing (Scrollable & Wrapped) ---
+	var allNewsLines []string
+	if m.newsLoading {
+		allNewsLines = append(allNewsLines, warnCard.Render(sp+" Fetching live RSS intelligence feeds..."))
+	} else if len(m.newsRes.Items) == 0 {
+		allNewsLines = append(allNewsLines, mutedCard.Render("No headlines available (offline or disabled)."))
+	} else {
+		innerNewsW := leftW - 17
+		if innerNewsW < 24 {
+			innerNewsW = 24
+		}
+		for i, it := range m.newsRes.Items {
+			chipColor := blue
+			switch strings.ToLower(it.Topic) {
+			case "malaysia":
+				chipColor = green
+			case "music":
+				chipColor = purple
+			}
+			chip := lipgloss.NewStyle().
+				Foreground(bgCanvas).
+				Background(chipColor).
+				Bold(true).
+				Width(10).
+				Align(lipgloss.Center).
+				Render(strings.ToUpper(it.Topic))
+
+			wrapped := lipgloss.NewStyle().
+				Foreground(textCol).
+				Background(bgCard).
+				Width(innerNewsW).
+				Render(it.Title)
+
+			row := lipgloss.JoinHorizontal(lipgloss.Top, chip, cardSp, wrapped)
+			if i > 0 {
+				allNewsLines = append(allNewsLines, "")
+			}
+			allNewsLines = append(allNewsLines, strings.Split(row, "\n")...)
+		}
+	}
+
+	newsVisibleH := newsH - 2
+	if newsVisibleH < 1 {
+		newsVisibleH = 1
+	}
+	newsStart, newsMax := clampScroll(m.newsScroll, len(allNewsLines), newsVisibleH)
+	newsEnd := newsStart + newsVisibleH
+	if newsEnd > len(allNewsLines) {
+		newsEnd = len(allNewsLines)
+	}
+	newsTitle := titleStyle.Render("◈ CURATED TODAY'S NEWS BRIEFING")
+	if newsMax > 0 {
+		newsTitle += cardSp + mutedCard.Render(fmt.Sprintf("[↑↓ %d/%d]", newsStart+1, newsMax+1))
+	}
+	newsBody := newsTitle + "\n\n" + strings.Join(allNewsLines[newsStart:newsEnd], "\n")
+	newsCardStyle := cardBase.Width(leftW).Height(newsH)
+	if m.focusedCard == 0 {
+		newsCardStyle = newsCardStyle.BorderForeground(orange)
+	}
+	newsCard := newsCardStyle.Render(newsBody)
+
+	leftColGap := lipgloss.NewStyle().Background(bgCanvas).Width(leftW + 1).Render("")
+	leftCol := lipgloss.JoinVertical(lipgloss.Left, pipelineCard, leftColGap, newsCard)
+
+	// --- RIGHT COLUMN: 1. System Hygiene (Startup + 3-in-1 SystemCare) ---
+	var hygLines []string
+	hygLines = append(hygLines, titleStyle.Render("◈ SYSTEM HYGIENE"))
+	if m.tempLoading {
+		hygLines = append(hygLines, warnCard.Render(sp+" Scanning temporary files..."))
+	} else if m.tempRes.Err != nil {
+		hygLines = append(hygLines, warnCard.Render("Error: "+m.tempRes.Err.Error()))
+	} else {
+		verb := "Cleaned:"
+		if m.tempRes.DryRun {
+			verb = "Eligible:"
+		}
+		line1 := okCard.Render(verb) + cardSp +
+			textCard.Render(fmt.Sprintf("%d files (%s)", m.tempRes.FilesRemoved, boot.FormatBytes(m.tempRes.BytesFreed))) +
+			cardSp + mutedCard.Render(fmt.Sprintf("• %dms", m.tempRes.Duration.Milliseconds()))
+		var line2 string
+		if m.systemCareBusy {
+			line2 = warnCard.Render(sp + " Running 3-in-1 SystemCare Deep Clean...")
+		} else if m.systemCareDone {
+			line2 = okCard.Render("Deep Clean:") + cardSp + textCard.Render(fmt.Sprintf("%d files (%s)", m.systemCareRes.FilesCleaned, boot.FormatBytes(m.systemCareRes.BytesFreed)))
+		} else {
+			line2 = mutedCard.Render("Press [c] for 3-in-1 SystemCare Deep Clean")
+		}
+		hygLines = append(hygLines, line1, line2)
+	}
+	hygieneCard := cardBase.Width(rightW).Height(hygieneH).MaxHeight(hygieneH + 2).Render(strings.Join(hygLines, "\n"))
+
+	// --- RIGHT COLUMN: 2. Today's Agenda (Scrollable) ---
+	var allCalLines []string
+	if m.calendarLoading {
+		allCalLines = append(allCalLines, warnCard.Render(sp+" Syncing Google Calendar..."))
+	} else if m.calendarRes.Err != nil {
+		allCalLines = append(allCalLines, warnCard.Render("Calendar error: "+truncate(m.calendarRes.Err.Error(), rightW-20)))
+	} else if m.calendarRes.Notice != "" {
+		allCalLines = append(allCalLines, mutedCard.Render(m.calendarRes.Notice))
+	} else if len(m.calendarRes.Events) == 0 {
+		allCalLines = append(allCalLines, okCard.Render("✓ Clear schedule today."))
+	} else {
+		for _, ev := range m.calendarRes.Events {
+			chip := lipgloss.NewStyle().Foreground(bgCanvas).Background(blue).Bold(true).Padding(0, 1).Render(ev.Start)
+			allCalLines = append(allCalLines, chip+cardSp+textCard.Render(truncate(ev.Summary, rightW-15)))
+		}
+	}
+	calVisibleH := calendarH - 1
+	if calVisibleH < 1 {
+		calVisibleH = 1
+	}
+	calStart, calMax := clampScroll(m.calendarScroll, len(allCalLines), calVisibleH)
+	calEnd := calStart + calVisibleH
+	if calEnd > len(allCalLines) {
+		calEnd = len(allCalLines)
+	}
+	calTitle := titleStyle.Render("◈ TODAY'S AGENDA")
+	if calMax > 0 {
+		calTitle += cardSp + mutedCard.Render(fmt.Sprintf("[↑↓ %d/%d]", calStart+1, calMax+1))
+	}
+	calBody := calTitle + "\n" + strings.Join(allCalLines[calStart:calEnd], "\n")
+	calCardStyle := cardBase.Width(rightW).Height(calendarH).MaxHeight(calendarH + 2)
+	if m.focusedCard == 1 {
+		calCardStyle = calCardStyle.BorderForeground(orange)
+	}
+	calendarCard := calCardStyle.Render(calBody)
+
+	// --- RIGHT COLUMN: 2. Package Updates (Scrollable) ---
+	var allWgLines []string
+	if m.wingetLoading {
+		allWgLines = append(allWgLines, warnCard.Render(sp+" Querying Windows Package Manager..."))
+	} else if m.wingetRes.Err != nil {
+		allWgLines = append(allWgLines, warnCard.Render("Winget error: "+m.wingetRes.Err.Error()))
+	} else if len(m.wingetRes.Updates) == 0 {
+		allWgLines = append(allWgLines, okCard.Render("✓ All tracked packages are up to date."))
+	} else {
+		allWgLines = append(allWgLines, warnCard.Render(fmt.Sprintf("%d upgrades available:", len(m.wingetRes.Updates))))
+		for _, u := range m.wingetRes.Updates {
+			row := okCard.Render("▸") + cardSp +
+				textCard.Render(truncate(u.Name, 22)) + cardSp +
+				mutedCard.Render(fmt.Sprintf("%s → %s", u.Version, u.Available))
+			allWgLines = append(allWgLines, row)
+		}
+	}
+	wgVisibleH := wingetH - 2
+	if wgVisibleH < 1 {
+		wgVisibleH = 1
+	}
+	wgStart, wgMax := clampScroll(m.wingetScroll, len(allWgLines), wgVisibleH)
+	wgEnd := wgStart + wgVisibleH
+	if wgEnd > len(allWgLines) {
+		wgEnd = len(allWgLines)
+	}
+	wgTitle := titleStyle.Render("◈ PACKAGE UPDATES (WINGET)")
+	if wgMax > 0 {
+		wgTitle += cardSp + mutedCard.Render(fmt.Sprintf("[↑↓ %d/%d]", wgStart+1, wgMax+1))
+	}
+	wgBody := wgTitle + "\n\n" + strings.Join(allWgLines[wgStart:wgEnd], "\n")
+	wgCardStyle := cardBase.Width(rightW).Height(wingetH)
+	if m.focusedCard == 2 {
+		wgCardStyle = wgCardStyle.BorderForeground(orange)
+	}
+	wingetCard := wgCardStyle.Render(wgBody)
+
+	// --- RIGHT COLUMN: 3. AI Agents ---
+	var agLines []string
+	agTitle := titleStyle.Render("◈ AI AGENTS")
+	if m.langsmithActive {
+		agTitle += cardSp + okCard.Render("[LangSmith]")
+	}
+	agLines = append(agLines, agTitle)
+	for _, ag := range agents.PlannedAgents() {
+		keyBadge := lipgloss.NewStyle().Foreground(gold).Background(lipgloss.Color("#21262d")).Bold(true).Padding(0, 1).Render(ag.Key)
+		statusText := mutedCard.Render(ag.Status)
+		switch ag.Key {
+		case "1":
+			if m.screenshotsBusy {
+				statusText = warnCard.Render(sp + " Sorting")
+			} else if m.screenshotsDone {
+				statusText = okCard.Render(fmt.Sprintf("✓ %d imgs", m.screenshotsRes.TotalFound))
+			} else {
+				statusText = okCard.Render("Ready")
+			}
+		case "2":
+			if m.downloadsBusy {
+				statusText = warnCard.Render(sp + " Running")
+			} else if m.downloadsDone {
+				statusText = okCard.Render(fmt.Sprintf("✓ %d files", m.downloadsRes.TotalFound))
+			} else {
+				statusText = okCard.Render("Ready")
+			}
+		case "3":
+			if m.bookmarksBusy {
+				statusText = warnCard.Render(sp + " Auditing")
+			} else if m.bookmarksDone {
+				statusText = okCard.Render(fmt.Sprintf("✓ %d (%d br)", m.bookmarksRes.TotalBookmarks, len(m.bookmarksRes.Browsers)))
+			} else {
+				statusText = okCard.Render("Ready")
+			}
+		case "4":
+			if m.readLaterBusy {
+				statusText = warnCard.Render(sp + " Fetching")
+			} else if m.readLaterDone {
+				statusText = okCard.Render(fmt.Sprintf("✓ %d items", len(m.readLaterRes.Items)))
+			} else {
+				statusText = okCard.Render("Ready")
+			}
+		}
+		row := keyBadge + cardSp + textCard.Render(truncate(ag.Name, rightW-18)) + cardSp + statusText
+		agLines = append(agLines, row)
+	}
+	agentCard := cardBase.Width(rightW).Height(agentH).Render(strings.Join(agLines, "\n"))
+
+	rightColGap := lipgloss.NewStyle().Background(bgCanvas).Width(rightW + 1).Render("")
+	rightCol := lipgloss.JoinVertical(lipgloss.Left, hygieneCard, rightColGap, calendarCard, rightColGap, wingetCard, rightColGap, agentCard)
+
+	// Paint the vertical column gap across the full bento height so terminal transparency never bleeds through.
+	colGap := lipgloss.NewStyle().Background(bgCanvas).Width(2).Height(actualRightTotalH).Render("")
+	bento := lipgloss.JoinHorizontal(lipgloss.Top, leftCol, colGap, rightCol)
+
+	// --- SLEEK OPENCODE-STYLE BOTTOM STATUS BAR ---
+	hint := func(k, label string) string {
+		return lipgloss.NewStyle().Foreground(gold).Background(bgCard).Bold(true).Render(k) +
+			lipgloss.NewStyle().Foreground(muted).Background(bgCard).Render(" "+label)
+	}
+	dotSep := lipgloss.NewStyle().Foreground(borderCol).Background(bgCard).Render("  ·  ")
+
+	statusMsg := m.agentStatus
+	if m.voiceStatus != "" {
+		statusMsg = m.voiceStatus
+	}
+	leftStatus := okCard.Render("●") + cardSp + textCard.Render("Ready")
+	if statusMsg != "" {
+		leftStatus = warnCard.Render("▸") + cardSp + textCard.Render(truncate(statusMsg, totalW/2-6))
+	}
+	if m.langsmithActive && statusMsg == "" {
+		leftStatus += dotSep + mutedCard.Render("LangSmith")
+	}
+
+	rightHints := strings.Join([]string{
+		hint("ctrl+k", "commands"),
+		hint("tab", "focus"),
+		hint("u", "updates"),
+		hint("v", "briefing"),
+		hint("q", "quit"),
+	}, dotSep)
+
+	barGapW := totalW - lipgloss.Width(leftStatus) - lipgloss.Width(rightHints) - 4
+	if barGapW < 2 {
+		barGapW = 2
+	}
+	barGap := lipgloss.NewStyle().Background(bgCard).Width(barGapW).Render("")
+	dock := lipgloss.NewStyle().
+		Background(bgCard).
+		Padding(0, 2).
+		Width(totalW).
+		Render(leftStatus + barGap + rightHints)
+
+	var content string
+	if spacerRows > 0 {
+		spacer := lipgloss.NewStyle().Background(bgCanvas).Width(totalW).Render("")
+		content = lipgloss.JoinVertical(lipgloss.Left, header, spacer, bento, spacer, dock)
+	} else {
+		spacer := lipgloss.NewStyle().Background(bgCanvas).Width(totalW).Render("")
+		content = lipgloss.JoinVertical(lipgloss.Left, header, bento, spacer, dock)
+	}
+
+	if m.showPalette {
+		content = m.renderPaletteModal(m.width, m.height, bgCanvas, bgCard, borderCol, gold, orange, muted, textCol)
+		return lipgloss.Place(
+			m.width,
+			m.height,
+			lipgloss.Center,
+			lipgloss.Center,
+			content,
+			lipgloss.WithWhitespaceBackground(bgCanvas),
+		)
+	}
+	if m.showReadLaterModal {
+		content = m.renderReadLaterModal(m.width, m.height, bgCanvas, bgCard, borderCol, gold, orange, blue, green, muted, textCol)
+		return lipgloss.Place(
+			m.width,
+			m.height,
+			lipgloss.Center,
+			lipgloss.Center,
+			content,
+			lipgloss.WithWhitespaceBackground(bgCanvas),
+		)
+	}
+
+	if m.showPkgModal {
+		content = m.renderPkgModal(m.width, m.height, bgCanvas, bgCard, borderCol, gold, orange, blue, green, muted, textCol)
+		return lipgloss.Place(
+			m.width,
+			m.height,
+			lipgloss.Center,
+			lipgloss.Center,
+			content,
+			lipgloss.WithWhitespaceBackground(bgCanvas),
+		)
+	}
+
+	// Fill the entire terminal viewport with solid bgCanvas so no transparent gaps bleed through.
+	return lipgloss.Place(
+		viewW,
+		viewH,
+		lipgloss.Center,
+		lipgloss.Top,
+		content,
+		lipgloss.WithWhitespaceBackground(bgCanvas),
+	)
+}
+
+func (m Model) renderPaletteModal(winW, winH int, bgCanvas, bgCard, borderCol, gold, orange, muted, textCol lipgloss.Color) string {
+	w := winW - 12
+	if w > 72 {
+		w = 72
+	}
+	if w < 52 {
+		w = 52
+	}
+	innerW := w - 6
+
+	titleSt := lipgloss.NewStyle().Bold(true).Foreground(gold).Background(bgCard)
+	mutedSt := lipgloss.NewStyle().Foreground(muted).Background(bgCard)
+	textSt := lipgloss.NewStyle().Foreground(textCol).Background(bgCard)
+	selSt := lipgloss.NewStyle().Foreground(bgCanvas).Background(gold).Bold(true)
+	cardSp := lipgloss.NewStyle().Background(bgCard).Render(" ")
+
+	prompt := titleSt.Render("❯ ") + textSt.Render(m.paletteQuery) + lipgloss.NewStyle().Foreground(orange).Background(bgCard).Render("█")
+	if m.paletteQuery == "" {
+		prompt = titleSt.Render("❯ ") + mutedSt.Render("Type a command...")
+	}
+
+	filtered := m.filteredPalette()
+	var rows []string
+	rows = append(rows, titleSt.Render("COMMANDS"), prompt, mutedSt.Render(strings.Repeat("─", innerW)))
+	if len(filtered) == 0 {
+		rows = append(rows, mutedSt.Render("No matching commands."))
+	} else {
+		for i, c := range filtered {
+			keyTag := fmt.Sprintf("[%s]", c.Key)
+			line := fmt.Sprintf("%-4s %s  %s", keyTag, c.Title, truncate(c.Desc, innerW-len(c.Title)-8))
+			if i == m.paletteSelected {
+				rows = append(rows, selSt.Width(innerW).Render("▸ "+truncate(line, innerW-2)))
+			} else {
+				rows = append(rows, textSt.Width(innerW).Render("  "+truncate(line, innerW-2)))
+			}
+		}
+	}
+	rows = append(rows, "", mutedSt.Render("↑↓ navigate"+cardSp+"·"+cardSp+"enter run"+cardSp+"·"+cardSp+"esc close"))
+
+	return lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(orange).
+		BorderBackground(bgCanvas).
+		Background(bgCard).
+		Padding(1, 2).
+		Width(w - 2).
+		Render(strings.Join(rows, "\n"))
+}
+
+func (m Model) renderReadLaterModal(winW, winH int, bgCanvas, bgCard, borderCol, gold, orange, blue, green, muted, textCol lipgloss.Color) string {
+	modalOuterW := winW - 4
+	if modalOuterW > 112 {
+		modalOuterW = 112
+	}
+	if modalOuterW < 64 {
+		modalOuterW = 64
+	}
+	innerW := modalOuterW - 6
+	listOuterW := int(float64(innerW) * 0.44)
+	if listOuterW < 26 {
+		listOuterW = 26
+	}
+	detailOuterW := innerW - listOuterW - 1
+	if detailOuterW < 30 {
+		detailOuterW = 30
+	}
+	paneInnerH := winH - 12
+	if paneInnerH > 20 {
+		paneInnerH = 20
+	}
+	if paneInnerH < 7 {
+		paneInnerH = 7
+	}
+
+	titleSt := lipgloss.NewStyle().Bold(true).Foreground(gold).Background(bgCard)
+	mutedSt := lipgloss.NewStyle().Foreground(muted).Background(bgCard)
+	textSt := lipgloss.NewStyle().Foreground(textCol).Background(bgCard)
+	okSt := lipgloss.NewStyle().Foreground(green).Bold(true).Background(bgCard)
+	warnSt := lipgloss.NewStyle().Foreground(orange).Bold(true).Background(bgCard)
+	selSt := lipgloss.NewStyle().Foreground(bgCanvas).Background(gold).Bold(true)
+	sp := spinnerFrames[m.spinIdx]
+
+	// Left Pane: Read-Later List
+	listContentW := listOuterW - 4
+	var listLines []string
+	listLines = append(listLines, titleSt.Render("◈ READ-LATER LIST"))
+	if m.readLaterBusy {
+		listLines = append(listLines, "", warnSt.Render(sp+" Fetching from Notion..."))
+	} else if m.readLaterRes.Err != nil {
+		listLines = append(listLines, "", warnSt.Render("Error: "+truncate(m.readLaterRes.Err.Error(), listContentW-7)))
+	} else if m.readLaterRes.Notice != "" {
+		listLines = append(listLines, "", mutedSt.Render(truncate(m.readLaterRes.Notice, listContentW)))
+	} else if len(m.readLaterRes.Items) == 0 {
+		listLines = append(listLines, "", okSt.Render("✓ No unread items found."))
+	} else {
+		listLines = append(listLines, "")
+		for i, it := range m.readLaterRes.Items {
+			if len(listLines) >= paneInnerH {
+				break
+			}
+			prefix := "  "
+			if i == 0 {
+				prefix = "★ "
+			}
+			label := truncate(prefix+it.Title, listContentW-2)
+			if i == m.readLaterSelected {
+				listLines = append(listLines, selSt.Width(listContentW).Render("▸ "+label))
+			} else {
+				listLines = append(listLines, textSt.Width(listContentW).Render("  "+label))
+			}
+		}
+	}
+	leftPane := lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(borderCol).
+		BorderBackground(bgCard).
+		Background(bgCard).
+		Padding(0, 1).
+		Width(listOuterW - 2).
+		Height(paneInnerH).
+		MaxHeight(paneInnerH + 2).
+		Render(strings.Join(listLines, "\n"))
+
+	// Right Pane: Brief Content & Links
+	detailContentW := detailOuterW - 4
+	var detLines []string
+	detLines = append(detLines, titleSt.Render("◈ ARTICLE BRIEF & LINKS"))
+	if len(m.readLaterRes.Items) > 0 && m.readLaterSelected < len(m.readLaterRes.Items) {
+		it := m.readLaterRes.Items[m.readLaterSelected]
+		wrappedTitle := lipgloss.NewStyle().Foreground(green).Background(bgCard).Bold(true).Width(detailContentW).Render(it.Title)
+		detLines = append(detLines, "")
+		detLines = append(detLines, strings.Split(wrappedTitle, "\n")...)
+
+		if it.Priority != "" {
+			detLines = append(detLines, mutedSt.Render("Tag / Priority: "+it.Priority))
+		}
+		if it.Summary != "" {
+			wrappedSum := lipgloss.NewStyle().Foreground(textCol).Background(bgCard).Width(detailContentW).Render(it.Summary)
+			detLines = append(detLines, "", titleSt.Render("Brief:"))
+			detLines = append(detLines, strings.Split(wrappedSum, "\n")...)
+		} else {
+			detLines = append(detLines, "", mutedSt.Render("No summary text in Notion properties — press Enter to open."))
+		}
+		if it.SourceURL != "" {
+			detLines = append(detLines, "", titleSt.Render("Article URL:"), mutedSt.Render(truncate(it.SourceURL, detailContentW)))
+		}
+		if it.URL != "" {
+			detLines = append(detLines, "", titleSt.Render("Notion Page:"), mutedSt.Render(truncate(it.URL, detailContentW)))
+		}
+	}
+	if len(detLines) > paneInnerH {
+		detLines = detLines[:paneInnerH]
+	}
+	rightPane := lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(borderCol).
+		BorderBackground(bgCard).
+		Background(bgCard).
+		Padding(0, 1).
+		Width(detailOuterW - 2).
+		Height(paneInnerH).
+		MaxHeight(paneInnerH + 2).
+		Render(strings.Join(detLines, "\n"))
+
+	paneGap := lipgloss.NewStyle().Background(bgCard).Width(1).Height(paneInnerH + 2).Render("")
+	body := lipgloss.JoinHorizontal(lipgloss.Top, leftPane, paneGap, rightPane)
+
+	keyCap := func(k, label string) string {
+		return lipgloss.NewStyle().Foreground(bgCanvas).Background(gold).Bold(true).Padding(0, 1).Render(k) +
+			lipgloss.NewStyle().Foreground(textCol).Background(bgCard).Padding(0, 1).Render(label)
+	}
+	sep := lipgloss.NewStyle().Background(bgCard).Render("  ")
+	footer := lipgloss.NewStyle().Background(bgCard).Width(innerW).Render(strings.Join([]string{
+		keyCap("↑↓", "Select"),
+		keyCap("Enter/o", "Open in Browser"),
+		keyCap("Esc", "Close"),
+	}, sep))
+
+	modalSpacer := lipgloss.NewStyle().Background(bgCard).Width(innerW).Render("")
+	modalContent := lipgloss.JoinVertical(
+		lipgloss.Left,
+		titleSt.Width(innerW).Render("◈ NOTION READ-LATER DIGEST"),
+		modalSpacer,
+		body,
+		modalSpacer,
+		footer,
+	)
+
+	return lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(orange).
+		BorderBackground(bgCanvas).
+		Background(bgCard).
+		Padding(1, 2).
+		Width(modalOuterW - 2).
+		Render(modalContent)
+}
+
+func (m Model) renderPkgModal(winW, winH int, bgCanvas, bgCard, borderCol, gold, orange, blue, green, muted, textCol lipgloss.Color) string {
+	// Fit strictly inside the actual terminal window (winW x winH) so nothing ever clips.
+	modalOuterW := winW - 4
+	if modalOuterW > 112 {
+		modalOuterW = 112
+	}
+	if modalOuterW < 64 {
+		modalOuterW = 64
+	}
+	// Outer modal has 2 border cols + 4 padding cols = 6 cols.
+	innerW := modalOuterW - 6
+
+	listOuterW := int(float64(innerW) * 0.42)
+	if listOuterW < 26 {
+		listOuterW = 26
+	}
+	detailOuterW := innerW - listOuterW - 1
+	if detailOuterW < 30 {
+		detailOuterW = 30
+	}
+
+	// Outer modal overhead: border(2) + padding(2) + title(2) + footer(2) = 8 rows.
+	paneInnerH := winH - 12
+	if paneInnerH > 20 {
+		paneInnerH = 20
+	}
+	if paneInnerH < 7 {
+		paneInnerH = 7
+	}
+
+	titleSt := lipgloss.NewStyle().Bold(true).Foreground(gold).Background(bgCard)
+	mutedSt := lipgloss.NewStyle().Foreground(muted).Background(bgCard)
+	textSt := lipgloss.NewStyle().Foreground(textCol).Background(bgCard)
+	okSt := lipgloss.NewStyle().Foreground(green).Bold(true).Background(bgCard)
+	warnSt := lipgloss.NewStyle().Foreground(orange).Bold(true).Background(bgCard)
+	selSt := lipgloss.NewStyle().Foreground(bgCanvas).Background(gold).Bold(true)
+	sp := spinnerFrames[m.spinIdx]
+
+	// Left Pane: Package List
+	listContentW := listOuterW - 4 // border(2) + padding(2)
+	var listLines []string
+	listLines = append(listLines, titleSt.Render("◈ AVAILABLE UPGRADES"))
+	if len(m.wingetRes.Updates) == 0 {
+		listLines = append(listLines, "", okSt.Render("✓ No upgrades available."))
+	} else {
+		listLines = append(listLines, "")
+		for i, u := range m.wingetRes.Updates {
+			if len(listLines) >= paneInnerH {
+				break
+			}
+			label := truncate(fmt.Sprintf("%s (%s→%s)", u.Name, u.Version, u.Available), listContentW-2)
+			if i == m.pkgSelected {
+				listLines = append(listLines, selSt.Width(listContentW).Render("▸ "+label))
+			} else {
+				listLines = append(listLines, textSt.Width(listContentW).Render("  "+label))
+			}
+		}
+	}
+	leftPane := lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(borderCol).
+		BorderBackground(bgCard).
+		Background(bgCard).
+		Padding(0, 1).
+		Width(listOuterW - 2).
+		Height(paneInnerH).
+		MaxHeight(paneInnerH + 2).
+		Render(strings.Join(listLines, "\n"))
+
+	// Right Pane: Changelog & Details (strictly clamped to paneInnerH lines)
+	detailContentW := detailOuterW - 4 // border(2) + padding(2)
+	var detLines []string
+	detLines = append(detLines, titleSt.Render("◈ PACKAGE DETAILS & CHANGELOG"))
+	if len(m.wingetRes.Updates) > 0 && m.pkgSelected < len(m.wingetRes.Updates) {
+		pkg := m.wingetRes.Updates[m.pkgSelected]
+		detLines = append(detLines,
+			okSt.Render(truncate(pkg.Name, detailContentW)),
+			mutedSt.Render(truncate(fmt.Sprintf("ID: %s  •  %s → %s", pkg.ID, pkg.Version, pkg.Available), detailContentW)),
+		)
+		if m.pkgDetailLoading[pkg.ID] {
+			detLines = append(detLines, "", warnSt.Render(sp+" Fetching changelog from winget..."))
+		} else if d, ok := m.pkgDetails[pkg.ID]; ok {
+			if d.Publisher != "" {
+				detLines = append(detLines, mutedSt.Render("Publisher: "+truncate(d.Publisher, detailContentW-11)))
+			}
+			if d.Description != "" {
+				wrappedDesc := lipgloss.NewStyle().Foreground(textCol).Background(bgCard).Width(detailContentW).Render(d.Description)
+				detLines = append(detLines, "")
+				detLines = append(detLines, strings.Split(wrappedDesc, "\n")...)
+			}
+			if d.ReleaseNotes != "" {
+				wrappedNotes := lipgloss.NewStyle().Foreground(textCol).Background(bgCard).Width(detailContentW).Render(d.ReleaseNotes)
+				detLines = append(detLines, "", titleSt.Render("Release Notes:"))
+				detLines = append(detLines, strings.Split(wrappedNotes, "\n")...)
+			} else if d.ReleaseNotesURL != "" {
+				detLines = append(detLines, "", mutedSt.Render("Changelog: "+truncate(d.ReleaseNotesURL, detailContentW-11)))
+			} else {
+				detLines = append(detLines, "", mutedSt.Render("No release notes published for this version."))
+			}
+		}
+	}
+	if len(detLines) > paneInnerH {
+		detLines = detLines[:paneInnerH]
+	}
+	rightPane := lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(borderCol).
+		BorderBackground(bgCard).
+		Background(bgCard).
+		Padding(0, 1).
+		Width(detailOuterW - 2).
+		Height(paneInnerH).
+		MaxHeight(paneInnerH + 2).
+		Render(strings.Join(detLines, "\n"))
+
+	paneGap := lipgloss.NewStyle().Background(bgCard).Width(1).Height(paneInnerH + 2).Render("")
+	body := lipgloss.JoinHorizontal(lipgloss.Top, leftPane, paneGap, rightPane)
+
+	// Live Progress Bar (shown while upgrading or right after completion)
+	cardSp := lipgloss.NewStyle().Background(bgCard).Render(" ")
+	var progressLine string
+	if m.pkgUpgrading && m.pkgUpgradeTotal > 0 {
+		barW := 24
+		// Animated progress: completed items + animated slice for active item
+		filled := (m.pkgUpgradeDone * barW) / m.pkgUpgradeTotal
+		if filled < barW {
+			pulse := (m.spinIdx % 4) + 1
+			if filled+pulse <= barW {
+				filled += pulse
+			}
+		}
+		bar := lipgloss.NewStyle().Foreground(green).Background(bgCard).Render(strings.Repeat("█", filled)) +
+			lipgloss.NewStyle().Foreground(borderCol).Background(bgCard).Render(strings.Repeat("░", barW-filled))
+		pct := (m.pkgUpgradeDone * 100) / m.pkgUpgradeTotal
+		progressLine = warnSt.Render(sp+" ") + bar + cardSp +
+			textSt.Render(fmt.Sprintf("%d%% (%d/%d)", pct, m.pkgUpgradeDone, m.pkgUpgradeTotal)) +
+			cardSp + mutedSt.Render("• "+truncate(m.pkgUpgradeStatus, innerW-barW-20))
+	} else if m.wingetLoading && m.pkgUpgradedAny {
+		progressLine = warnSt.Render(sp + " Re-syncing winget package list...")
+	} else if m.pkgUpgradeStatus != "" {
+		progressLine = okSt.Render("▸ " + truncate(m.pkgUpgradeStatus, innerW-4))
+	}
+
+	// Modal Footer / Actions
+	keyCap := func(k, label string) string {
+		return lipgloss.NewStyle().Foreground(bgCanvas).Background(gold).Bold(true).Padding(0, 1).Render(k) +
+			lipgloss.NewStyle().Foreground(textCol).Background(bgCard).Padding(0, 1).Render(label)
+	}
+	sep := lipgloss.NewStyle().Background(bgCard).Render("  ")
+	footer := strings.Join([]string{
+		keyCap("↑↓", "Select"),
+		keyCap("Enter", "Upgrade"),
+		keyCap("a", "Upgrade All"),
+		keyCap("Esc", "Close"),
+	}, sep)
+
+	modalSpacer := lipgloss.NewStyle().Background(bgCard).Width(innerW).Render("")
+	modalParts := []string{
+		titleSt.Width(innerW).Render("◈ WINGET PACKAGE INSPECTOR & UPGRADER"),
+		modalSpacer,
+		body,
+	}
+	if progressLine != "" {
+		modalParts = append(modalParts, lipgloss.NewStyle().Background(bgCard).Width(innerW).Render(progressLine))
+	} else {
+		modalParts = append(modalParts, modalSpacer)
+	}
+	modalParts = append(modalParts, lipgloss.NewStyle().Background(bgCard).Width(innerW).Render(footer))
+	modalContent := lipgloss.JoinVertical(lipgloss.Left, modalParts...)
+
+	return lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(orange).
+		BorderBackground(bgCanvas).
+		Background(bgCard).
+		Padding(1, 2).
+		Width(modalOuterW - 2).
+		Render(modalContent)
+}
+
+func clampScroll(offset, total, visible int) (int, int) {
+	maxScroll := total - visible
+	if maxScroll < 0 {
+		maxScroll = 0
+	}
+	if offset < 0 {
+		return 0, maxScroll
+	}
+	if offset > maxScroll {
+		return maxScroll, maxScroll
+	}
+	return offset, maxScroll
+}
+
+func truncate(s string, max int) string {
+	if max <= 3 {
+		return s
+	}
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	return string(r[:max-3]) + "..."
+}
