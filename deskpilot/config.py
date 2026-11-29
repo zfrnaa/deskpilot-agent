@@ -268,6 +268,7 @@ class DaemonConfig(BaseModel):
     poll_interval_seconds: int = 60
     screenshot_threshold: int = 10
     downloads_cadence_days: int = 5
+    auto_sort_on_cadence: bool = True
     notification_style: str = "bento"
 
 

@@ -1,6 +1,9 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
+	"flag"
 	"fmt"
 	"log"
 	"os"
@@ -9,6 +12,7 @@ import (
 
 	"deskpilot/daemon/internal/db"
 	"deskpilot/daemon/internal/notify"
+	"deskpilot/daemon/internal/power"
 	"deskpilot/daemon/internal/runner"
 	"deskpilot/daemon/internal/tray"
 	"deskpilot/daemon/internal/watcher"
@@ -42,7 +46,37 @@ func findProjectRoot() string {
 	return "."
 }
 
+func toPowerConfig(c *Config) power.Config {
+	if c == nil {
+		return power.Config{}
+	}
+	return power.Config{
+		Enabled:             c.Power.Enabled,
+		NormalPlan:          c.Power.NormalPlan,
+		GamingPlan:          c.Power.GamingPlan,
+		BrightnessEnabled:   c.Power.BrightnessEnabled,
+		BrightnessACDefault: c.Power.BrightnessACDefault,
+		BrightnessDCDefault: c.Power.BrightnessDCDefault,
+		BrightnessGamingAC:  c.Power.BrightnessGamingAC,
+		BrightnessGamingDC:  c.Power.BrightnessGamingDC,
+		GameProcesses:       c.Memory.GameProcesses,
+	}
+}
+
 func main() {
+	syncPowerFlag := flag.Bool("sync-power", false, "Run one-shot power plan and brightness sync and exit")
+	clearRAMFlag := flag.Bool("clear-ram", false, "Purge the Windows Standby List and exit")
+	dryRunFlag := flag.Bool("dry-run", false, "Do not mutate power plan, brightness, or SQLite state")
+	jsonFlag := flag.Bool("json", false, "Output --sync-power result as JSON")
+	flag.Parse()
+
+	if *clearRAMFlag {
+		if err := watcher.ClearRAM(); err != nil {
+			os.Exit(1)
+		}
+		return
+	}
+
 	projectRoot = findProjectRoot()
 
 	loadedCfg, err := LoadConfig(projectRoot)
@@ -60,6 +94,37 @@ func main() {
 		defer store.Close()
 	}
 
+	if *syncPowerFlag {
+		res := power.Sync(toPowerConfig(cfg), store, power.SyncOptions{DryRun: *dryRunFlag})
+		if *jsonFlag {
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			_ = enc.Encode(res)
+		} else {
+			fmt.Printf("mode=%s source=%s game=%q plan=%q brightness=%d\n",
+				res.TargetMode, res.PowerSource, res.ActiveGame, res.TargetPlan, res.TargetBrightness)
+		}
+		return
+	}
+
+	// Start instant AC/DC power-change listener
+	startPowerEventListener(context.Background(), func() {
+		if cfg.Power.Enabled {
+			power.Sync(toPowerConfig(cfg), store, power.SyncOptions{})
+		}
+	})
+
+	// Fast 10s ticker for responsive game launch/exit power & brightness sync
+	go func() {
+		ticker := time.NewTicker(10 * time.Second)
+		defer ticker.Stop()
+		for range ticker.C {
+			if cfg.Power.Enabled {
+				power.Sync(toPowerConfig(cfg), store, power.SyncOptions{})
+			}
+		}
+	}()
+
 	// Start background watcher loop in goroutine
 	go runWatcherLoop()
 
@@ -69,12 +134,20 @@ func main() {
 			_ = runner.RunDeskPilotInteractive(projectRoot, "--tui")
 		},
 		OnClearRAM: func() {
-			// Trigger Python memory optimization pipeline with elevated privileges
 			go func() {
-				err := runner.RunDeskPilotElevated(projectRoot, "--clear-ram")
+				alreadyAdmin, err := runner.EnsureElevatedForSelf("--clear-ram", true, projectRoot, "--clear-ram")
 				if err != nil {
-					// Fallback to silent non-elevated if UAC is canceled
-					_ = runner.RunDeskPilotSilent(projectRoot, "--clear-ram")
+					_ = notify.ShowBentoNotification("Memory Optimization Failed", err.Error(), "")
+					return
+				}
+				if !alreadyAdmin {
+					// Elevated child was launched to run --clear-ram.
+					_ = notify.ShowBentoNotification("Memory Optimization", "Standby list purged and process working sets trimmed.", "")
+					return
+				}
+				if err := watcher.ClearRAM(); err != nil {
+					_ = notify.ShowBentoNotification("Memory Optimization Failed", err.Error(), "")
+					return
 				}
 				_ = notify.ShowBentoNotification("Memory Optimization", "Standby list purged and process working sets trimmed.", "")
 			}()
@@ -156,6 +229,18 @@ func checkThresholds() {
 			} else if eligibleCount == 0 {
 				// Downloads folder is clean; auto-advance timestamp without nagging
 				_ = store.RecordTimestamp(db.DownloadsLastTriggerKey)
+			} else if cfg.Daemon.AutoSortOnCadence {
+				moved, sortErr := watcher.AutoSortDownloads(cfg.Downloads.Directory, watcher.DownloadsMinFileAge)
+				if sortErr != nil {
+					log.Printf("downloads auto-sort error on %s: %v", cfg.Downloads.Directory, sortErr)
+				} else if moved > 0 {
+					dispatchAlert(
+						"Downloads Auto-Sorted",
+						fmt.Sprintf("Sorted %d files into category folders.", moved),
+						"deskpilot://open",
+					)
+				}
+				_ = store.RecordTimestamp(db.DownloadsLastTriggerKey)
 			} else {
 				title := "Downloads Hygiene Alert"
 				body := fmt.Sprintf("%d-day downloads hygiene cadence reached (%d items found). Ready to organize files.", cfg.Daemon.DownloadsCadenceDays, eligibleCount)
@@ -182,6 +267,6 @@ func checkThresholds() {
 
 	// 4. Dynamic power plan sync
 	if cfg.Power.Enabled {
-		_ = runner.RunDeskPilotSilent(projectRoot, "--sync-power")
+		power.Sync(toPowerConfig(cfg), store, power.SyncOptions{})
 	}
 }

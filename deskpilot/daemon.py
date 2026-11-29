@@ -168,6 +168,39 @@ def count_eligible_downloads(
     return eligible
 
 
+def auto_sort_downloads(
+    downloads_dir: Path,
+    installer_max_age_days: int = 30,
+    min_file_age_minutes: int = 10,
+) -> tuple[int, int]:
+    """Sort eligible top-level files into category folders without deleting anything.
+
+    Returns (files_sorted, pending_deletions_count).
+    """
+    from deskpilot.agent_tasks.downloads_agent.actions import (
+        assemble_action_plan,
+        categorize_items,
+        execute_approved_actions,
+        scan_directory,
+    )
+
+    items, _ = scan_directory(downloads_dir)
+    if not items:
+        return 0, 0
+    categorized = categorize_items(
+        items,
+        installer_max_age_days=installer_max_age_days,
+        min_file_age_minutes=min_file_age_minutes,
+    )
+    plan = assemble_action_plan(categorized)
+    sort_keys = [k for k in plan if k.startswith("sort_")]
+    pending_deletes = sum(len(v) for k, v in plan.items() if k.startswith("delete_"))
+    if not sort_keys:
+        return 0, pending_deletes
+    _, moved, _ = execute_approved_actions(categorized, sort_keys, sort_root=downloads_dir)
+    return moved, pending_deletes
+
+
 def should_trigger_downloads_triage(
     store: SQLiteStore,
     cadence_days: int = 5,
@@ -321,7 +354,21 @@ async def run_daemon_tick(
         eligible_downloads = count_eligible_downloads(downloads_dir)
         if len(eligible_downloads) > 0:
             result.downloads_triggered = True
-            if send_notifications:
+            if settings.daemon.auto_sort_on_cadence:
+                moved, pending_deletes = auto_sort_downloads(
+                    downloads_dir,
+                    installer_max_age_days=settings.downloads.stale_days,
+                )
+                if send_notifications and (moved > 0 or pending_deletes > 0):
+                    msg = f"Sorted {moved} files into category folders."
+                    if pending_deletes > 0:
+                        msg += f" {pending_deletes} duplicates/stale installers waiting for review."
+                    send_windows_toast(
+                        title="Downloads Auto-Sorted",
+                        message=msg,
+                        action_command="deskpilot://open",
+                    )
+            elif send_notifications:
                 send_windows_toast(
                     title="DeskPilot Downloads Maintenance",
                     message=f"It's been {downloads_cadence_days} days since your last downloads triage ({len(eligible_downloads)} files found). Run DeskPilot to organize recent files.",

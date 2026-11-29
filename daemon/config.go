@@ -20,6 +20,7 @@ type Config struct {
 		PollIntervalSeconds  float64 `yaml:"poll_interval_seconds"`
 		ScreenshotThreshold  int     `yaml:"screenshot_threshold"`
 		DownloadsCadenceDays int     `yaml:"downloads_cadence_days"`
+		AutoSortOnCadence    bool    `yaml:"auto_sort_on_cadence"`
 		NotificationStyle    string  `yaml:"notification_style"` // "bento" or "toast"
 	} `yaml:"daemon"`
 	Storage struct {
@@ -27,13 +28,21 @@ type Config struct {
 		DbPath  string `yaml:"db_path"`
 	} `yaml:"storage"`
 	Memory struct {
-		Enabled                         bool `yaml:"enabled"`
-		PeriodicCleanupEnabled          bool `yaml:"periodic_cleanup_enabled"`
-		PeriodicIntervalMinutes         int  `yaml:"periodic_interval_minutes"`
-		HighMemoryLoadThresholdPercent int  `yaml:"high_memory_load_threshold_percent"`
+		Enabled                         bool     `yaml:"enabled"`
+		PeriodicCleanupEnabled          bool     `yaml:"periodic_cleanup_enabled"`
+		PeriodicIntervalMinutes         int      `yaml:"periodic_interval_minutes"`
+		HighMemoryLoadThresholdPercent int      `yaml:"high_memory_load_threshold_percent"`
+		GameProcesses                   []string `yaml:"game_processes"`
 	} `yaml:"memory"`
 	Power struct {
-		Enabled bool `yaml:"enabled"`
+		Enabled             bool   `yaml:"enabled"`
+		NormalPlan          string `yaml:"normal_plan"`
+		GamingPlan          string `yaml:"gaming_plan"`
+		BrightnessEnabled   bool   `yaml:"brightness_enabled"`
+		BrightnessACDefault int    `yaml:"brightness_ac_default"`
+		BrightnessDCDefault int    `yaml:"brightness_dc_default"`
+		BrightnessGamingAC  int    `yaml:"brightness_gaming_ac"`
+		BrightnessGamingDC  int    `yaml:"brightness_gaming_dc"`
 	} `yaml:"power"`
 }
 
@@ -61,6 +70,7 @@ func DefaultConfig(projectRoot string) *Config {
 	cfg.Daemon.PollIntervalSeconds = 60
 	cfg.Daemon.ScreenshotThreshold = 10
 	cfg.Daemon.DownloadsCadenceDays = 5
+	cfg.Daemon.AutoSortOnCadence = true
 	cfg.Daemon.NotificationStyle = "bento"
 	cfg.Storage.Enabled = true
 	cfg.Memory.Enabled = true
@@ -68,6 +78,13 @@ func DefaultConfig(projectRoot string) *Config {
 	cfg.Memory.PeriodicIntervalMinutes = 30
 	cfg.Memory.HighMemoryLoadThresholdPercent = 75
 	cfg.Power.Enabled = true
+	cfg.Power.NormalPlan = "381b4222-f694-41f0-9685-ff5bb260df2e"
+	cfg.Power.GamingPlan = "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c"
+	cfg.Power.BrightnessEnabled = true
+	cfg.Power.BrightnessACDefault = 20
+	cfg.Power.BrightnessDCDefault = 10
+	cfg.Power.BrightnessGamingAC = 35
+	cfg.Power.BrightnessGamingDC = 20
 
 	resolveDefaultPaths(&cfg, projectRoot)
 	return &cfg

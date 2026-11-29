@@ -158,3 +158,95 @@ func TestCountEligibleDownloads(t *testing.T) {
 		t.Fatalf("Expected 3 eligible files with minAge=0, got %d, err: %v", count, err)
 	}
 }
+
+func TestAutoSortDownloads(t *testing.T) {
+	tmpDir := t.TempDir()
+	old := time.Now().Add(-1 * time.Hour)
+	for _, name := range []string{"pic.png", "archive.zip", "movie.mp4.crdownload"} {
+		p := filepath.Join(tmpDir, name)
+		os.WriteFile(p, []byte("x"), 0644)
+		os.Chtimes(p, old, old)
+	}
+	os.WriteFile(filepath.Join(tmpDir, "fresh.pdf"), []byte("fresh"), 0644)
+
+	moved, err := AutoSortDownloads(tmpDir, DownloadsMinFileAge)
+	if err != nil {
+		t.Fatalf("AutoSortDownloads error: %v", err)
+	}
+	if moved != 2 {
+		t.Fatalf("Expected 2 moved files, got %d", moved)
+	}
+	if _, err := os.Stat(filepath.Join(tmpDir, "Images", "pic.png")); err != nil {
+		t.Fatalf("Expected pic.png in Images: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(tmpDir, "Archives", "archive.zip")); err != nil {
+		t.Fatalf("Expected archive.zip in Archives: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(tmpDir, "fresh.pdf")); err != nil {
+		t.Fatalf("Expected fresh.pdf to remain in place: %v", err)
+	}
+}
+
+func TestCategoryFolderFor(t *testing.T) {
+	cases := []struct {
+		name string
+		want string
+	}{
+		{"setup.exe", "Installers"},
+		{"app.msi", "Installers"},
+		{"bundle.tar.gz", "Archives"},
+		{"backup.tar.bz2", "Archives"},
+		{"src.tar.xz", "Archives"},
+		{"archive.7z", "Archives"},
+		{"report.pdf", "Documents"},
+		{"notes.md", "Documents"},
+		{"photo.JPG", "Images"},
+		{"clip.mp4", "Videos"},
+		{"track.flac", "Audio"},
+		{"main.go", "Code"},
+		{"script.ps1", "Code"},
+		{"unknown.xyz", "Other"},
+	}
+	for _, tc := range cases {
+		if got := categoryFolderFor(tc.name); got != tc.want {
+			t.Errorf("categoryFolderFor(%q) = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestAutoSortDownloads_CollisionsAndSystemExts(t *testing.T) {
+	tmpDir := t.TempDir()
+	old := time.Now().Add(-1 * time.Hour)
+
+	// Pre-populate destination with report.pdf to test collision suffixing
+	docsDir := filepath.Join(tmpDir, "Documents")
+	if err := os.MkdirAll(docsDir, 0755); err != nil {
+		t.Fatalf("MkdirAll error: %v", err)
+	}
+	os.WriteFile(filepath.Join(docsDir, "report.pdf"), []byte("existing"), 0644)
+
+	for _, name := range []string{"report.pdf", "driver.sys", "lib.dll", "dev.drv", "archive.tar.gz"} {
+		p := filepath.Join(tmpDir, name)
+		os.WriteFile(p, []byte("x"), 0644)
+		os.Chtimes(p, old, old)
+	}
+
+	moved, err := AutoSortDownloads(tmpDir, DownloadsMinFileAge)
+	if err != nil {
+		t.Fatalf("AutoSortDownloads error: %v", err)
+	}
+	if moved != 2 {
+		t.Fatalf("Expected 2 moved files (report.pdf + archive.tar.gz), got %d", moved)
+	}
+	if _, err := os.Stat(filepath.Join(docsDir, "report_1.pdf")); err != nil {
+		t.Fatalf("Expected collision-safe report_1.pdf in Documents: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(tmpDir, "Archives", "archive.tar.gz")); err != nil {
+		t.Fatalf("Expected archive.tar.gz in Archives: %v", err)
+	}
+	for _, skipped := range []string{"driver.sys", "lib.dll", "dev.drv"} {
+		if _, err := os.Stat(filepath.Join(tmpDir, skipped)); err != nil {
+			t.Fatalf("Expected %s to remain in place: %v", skipped, err)
+		}
+	}
+}

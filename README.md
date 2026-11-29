@@ -1,6 +1,6 @@
 # DeskPilot
 
-> Your Windows morning routine on autopilot.
+> Your Windows daily routine on autopilot.
 
 Every time you log in, DeskPilot cleans temporary junk, purges standby RAM, checks for app updates, and speaks your daily agenda—in under a second.
 
@@ -63,7 +63,7 @@ DeskPilot uses a dual-layer design to separate sub-second boot hygiene from on-d
 
 ### Prerequisites
 - Windows 10 / 11 (64-bit)
-- Python 3.12+
+- Python 3.14+
 - [`uv`](https://docs.astral.sh/uv/)
 
 ### 1. Install & Setup

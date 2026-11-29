@@ -2,39 +2,12 @@ package notify
 
 import (
 	"fmt"
-	"os"
-	"os/exec"
-	"path/filepath"
 	"strings"
-	"syscall"
-	"time"
 )
 
 // ShowBentoNotification displays a native floating Bento-styled popup card in the bottom-right corner.
 func ShowBentoNotification(title, body, actionCommand string) error {
-	htaHTML := buildBentoHTA(title, body, actionCommand)
-
-	tmpFile := filepath.Join(os.TempDir(), fmt.Sprintf("deskpilot_toast_%d.hta", time.Now().UnixNano()))
-	if err := os.WriteFile(tmpFile, []byte(htaHTML), 0644); err != nil {
-		return err
-	}
-
-	cmd := exec.Command("mshta.exe", tmpFile)
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		CreationFlags: 0x08000000,
-	}
-	if err := cmd.Start(); err != nil {
-		_ = os.Remove(tmpFile)
-		return err
-	}
-
-	// Clean up temporary HTA file after timeout in background
-	go func() {
-		time.Sleep(12 * time.Second)
-		_ = os.Remove(tmpFile)
-	}()
-
-	return nil
+	return showNativeBento(title, body, actionCommand)
 }
 
 func buildBentoHTA(title, body, actionCommand string) string {
@@ -65,19 +38,18 @@ func buildBentoHTA(title, body, actionCommand string) string {
   html, body {
     width: 320px;
     height: 160px;
-    background: transparent;
+    background: #161b22;
     overflow: hidden;
   }
   .bento-card {
-    width: 316px;
-    height: 154px;
-    margin: 2px;
+    width: 320px;
+    height: 160px;
+    margin: 0;
     background: #161b22;
-    border: 1px solid #30363d;
-    border-radius: 8px;
-    padding: 12px 14px;
+    border: none;
+    border-radius: 12px;
+    padding: 14px 16px;
     color: #c9d1d9;
-    box-shadow: 0 10px 25px rgba(0,0,0,0.8);
   }
   .header {
     display: flex;

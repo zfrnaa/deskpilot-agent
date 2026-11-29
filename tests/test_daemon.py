@@ -231,3 +231,21 @@ def test_count_eligible_downloads_skips_windows_hidden_files(tmp_path: Path):
     subprocess.run(["attrib", "+h", str(tmp_path / "hidden.pdf")], check=True)
     res = count_eligible_downloads(tmp_path, min_age_seconds=0)
     assert [p.name for p in res] == ["visible.pdf"]
+
+
+def test_auto_sort_downloads_sorts_without_deleting(tmp_path: Path):
+    from deskpilot.daemon import auto_sort_downloads
+
+    old = time.time() - 3600
+    for name in ("pic.png", "doc.pdf", "doc (1).pdf"):
+        (tmp_path / name).write_text("data")
+        os.utime(tmp_path / name, (old, old))
+    (tmp_path / "fresh.zip").write_text("fresh")
+
+    moved, pending_deletes = auto_sort_downloads(tmp_path, installer_max_age_days=30, min_file_age_minutes=10)
+    assert moved == 2
+    assert pending_deletes == 1
+    assert (tmp_path / "Images" / "pic.png").exists()
+    assert (tmp_path / "Documents" / "doc.pdf").exists()
+    assert (tmp_path / "doc (1).pdf").exists()  # duplicate NOT deleted by auto-sort
+    assert (tmp_path / "fresh.zip").exists()  # recent file skipped

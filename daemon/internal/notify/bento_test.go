@@ -1,8 +1,10 @@
 package notify
 
 import (
+	"os"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestBuildBentoHTA_EscapesActionCommand(t *testing.T) {
@@ -47,4 +49,14 @@ func TestBuildToastXML_EscapesActionCommand(t *testing.T) {
 	if !strings.Contains(xmlStr, `arguments="deskpilot://open?x=&#34;1&#34;&amp;y=&lt;2&gt;"`) {
 		t.Fatalf("expected XML-escaped arguments attribute, got: %s", xmlStr)
 	}
+}
+
+func TestPreviewBentoNotification(t *testing.T) {
+	if os.Getenv("DESKPILOT_PREVIEW_BENTO") != "1" {
+		t.Skip("set DESKPILOT_PREVIEW_BENTO=1 to preview the live Bento popup")
+	}
+	if err := ShowBentoNotification("Downloads Auto-Sorted", "Sorted 12 files into category folders.", "deskpilot://open"); err != nil {
+		t.Fatalf("ShowBentoNotification: %v", err)
+	}
+	time.Sleep(1 * time.Second)
 }
