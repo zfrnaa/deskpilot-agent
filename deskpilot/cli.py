@@ -1239,30 +1239,8 @@ async def main_async(
         return 0
 
     if clear_ram:
-        from deskpilot.boot_tasks.memory_manager import (
-            get_system_memory_status,
-            perform_game_standby_purge,
-            perform_periodic_memory_cleanup,
-        )
-        before_mem = get_system_memory_status()
-        c.print(f"[bold cyan]Physical Memory Before:[/bold cyan] {before_mem.used_gb:.1f} GB / {before_mem.total_gb:.1f} GB ({before_mem.memory_load_percent}% load)")
-        c.print("[cyan]Purging Windows Standby List & Trimming Inactive Working Sets...[/cyan]")
-        game_procs = settings.memory.game_processes if getattr(settings, "memory", None) else None
-        purge_res = None
-        if not periodic:
-            purge_res = perform_game_standby_purge(game_procs)
-        clean_res = perform_periodic_memory_cleanup(
-            game_procs, force_even_if_gaming=not periodic
-        )
-        after_mem = get_system_memory_status()
-        if periodic and clean_res.game_running:
-            c.print(f"[yellow]Skipped periodic memory optimization: game '{clean_res.active_game}' is actively running.[/yellow]")
-            return 0
-        c.print(f"[bold green]Memory Optimization Complete:[/bold green] Available: [bold cyan]{after_mem.available_gb:.1f} GB[/bold cyan] (Load: {after_mem.memory_load_percent}%)")
-        if (purge_res and purge_res.standby_purged) or clean_res.standby_purged:
-            c.print("  [green]✓ Standby List purged[/green]")
-        if clean_res.modified_flushed:
-            c.print("  [green]✓ Modified Page List committed to disk[/green]")
+        c.print("[yellow]--clear-ram is now handled natively by deskpilot-go.exe --clear-ram.[/yellow]")
+        return 0
         c.print(f"  [green]✓ Trimmed {clean_res.processes_trimmed} user process working sets[/green]")
         return 0
 

@@ -305,6 +305,11 @@ class PowerConfig(BaseModel):
     enabled: bool = True
     gaming_plan: str = "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c"  # High Performance
     normal_plan: str = "381b4222-f694-41f0-9685-ff5bb260df2e"  # Balanced
+    brightness_enabled: bool = True
+    brightness_ac_default: int = 20
+    brightness_dc_default: int = 10
+    brightness_gaming_ac: int = 35
+    brightness_gaming_dc: int = 20
 
 
 class Settings(BaseSettings):

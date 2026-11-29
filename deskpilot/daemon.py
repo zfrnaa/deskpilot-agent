@@ -9,17 +9,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from deskpilot.boot_tasks.memory_manager import (
-    detect_active_game,
-    get_system_memory_status,
-    perform_game_standby_purge,
-    perform_periodic_memory_cleanup,
-)
-from deskpilot.boot_tasks.power_manager import (
-    get_active_power_plan_guid,
-    resolve_power_plan_guid,
-    set_power_plan,
-)
 from deskpilot.config import Settings
 from deskpilot.storage.store import SQLiteStore
 from deskpilot.ui.notifications import send_windows_toast
@@ -269,13 +258,22 @@ def sync_power_plan(
     target_guid = resolve_power_plan_guid(target_plan)
     active_guid = get_active_power_plan_guid()
 
+    switched_mode: str | None = None
     if prev_mode != target_mode or (target_guid and active_guid and active_guid != target_guid):
         ok, _ = set_power_plan(target_plan)
         if ok:
             store.put(DAEMON_NAMESPACE, POWER_ACTIVE_MODE_KEY, {"mode": target_mode})
-            return active_game, target_mode
+            switched_mode = target_mode
 
-    return active_game, None
+    sync_brightness(
+        BrightnessController(),
+        store,
+        DAEMON_NAMESPACE,
+        power_cfg,
+        is_gaming=bool(active_game),
+    )
+
+    return active_game, switched_mode
 
 
 async def run_daemon_tick(
