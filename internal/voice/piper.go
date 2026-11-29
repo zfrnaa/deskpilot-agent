@@ -83,30 +83,56 @@ func EnsurePiperInstalled(cfg config.VoiceConfig) (string, string, error) {
 	return piperExe, modelPath, nil
 }
 
-// Speak synthesizes speech strictly using Piper (auto-installing Piper + voice model if missing).
+// Speak synthesizes speech using Kokoro (Python one-shot) if available,
+// falling back to Windows SAPI. Both exit immediately after playback finishes.
 func Speak(cfg config.VoiceConfig, text string) (string, error) {
 	if !cfg.Enabled {
 		return "", fmt.Errorf("voice briefing is disabled in config.yaml")
 	}
 
-	piperExe, modelPath, err := EnsurePiperInstalled(cfg)
-	if err != nil {
-		return "", err
+	if err := speakKokoro(text); err == nil {
+		return "Kokoro", nil
 	}
 
-	wavPath := filepath.Join(os.TempDir(), "deskpilot_briefing.wav")
-	cmd := exec.Command(piperExe, "--model", modelPath, "--output_file", wavPath)
+	if err := speakWindowsSAPI(text); err != nil {
+		return "", fmt.Errorf("voice briefing failed: %w", err)
+	}
+	return "Windows SAPI", nil
+}
+
+func speakKokoro(text string) error {
+	modelPath := "kokoro-v1.0.onnx"
+	voicesPath := "voices-v1.0.bin"
+	if home, err := os.UserHomeDir(); err == nil {
+		cacheDir := filepath.Join(home, ".cache", "deskpilot", "kokoro")
+		_ = os.MkdirAll(cacheDir, 0o755)
+		modelPath = filepath.Join(cacheDir, "kokoro-v1.0.onnx")
+		voicesPath = filepath.Join(cacheDir, "voices-v1.0.bin")
+
+		if _, err := os.Stat(modelPath); err != nil {
+			_ = downloadFile("https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/kokoro-v1.0.onnx", modelPath)
+		}
+		if _, err := os.Stat(voicesPath); err != nil {
+			_ = downloadFile("https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/voices-v1.0.bin", voicesPath)
+		}
+	}
+
+	py := fmt.Sprintf(`import sys, sounddevice as sd
+from kokoro_onnx import Kokoro
+k = Kokoro(%q, %q)
+samples, sr = k.create(sys.stdin.read(), voice="af_heart", speed=1.0, lang="en-us")
+sd.play(samples, sr)
+sd.wait()`, modelPath, voicesPath)
+	cmd := exec.Command("uv", "run", "python", "-c", py)
 	cmd.Stdin = bytes.NewBufferString(text)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return "", fmt.Errorf("piper failed: %w (%s)", err, strings.TrimSpace(string(out)))
-	}
+	return cmd.Run()
+}
 
-	playCmd := exec.Command("powershell", "-NoProfile", "-Command",
-		fmt.Sprintf(`(New-Object Media.SoundPlayer '%s').PlaySync()`, wavPath))
-	if err := playCmd.Run(); err != nil {
-		return "", fmt.Errorf("audio playback failed: %w", err)
-	}
-	return "Piper", nil
+func speakWindowsSAPI(text string) error {
+	ps := `Add-Type -AssemblyName System.Speech; $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; $s.Speak([Console]::In.ReadToEnd())`
+	cmd := exec.Command("powershell", "-NoProfile", "-Command", ps)
+	cmd.Stdin = bytes.NewBufferString(text)
+	return cmd.Run()
 }
 
 func downloadFile(url, dest string) error {

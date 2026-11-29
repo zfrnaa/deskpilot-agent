@@ -2,10 +2,15 @@ package tui
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
+	"unsafe"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
@@ -27,7 +32,7 @@ type voiceDoneMsg struct {
 }
 type screenshotsDoneMsg agents.ScreenshotResult
 type downloadsDoneMsg agents.DownloadsResult
-type bookmarkDoneMsg agents.BookmarkAuditResult
+type bookmarkDoneMsg agents.BookmarkCleanupResult
 type readLaterDoneMsg agents.ReadLaterResult
 type pkgDetailMsg boot.PackageDetail
 type pkgUpgradeDoneMsg struct {
@@ -90,7 +95,7 @@ type Model struct {
 	downloadsRes     agents.DownloadsResult
 	bookmarksBusy    bool
 	bookmarksDone    bool
-	bookmarksRes     agents.BookmarkAuditResult
+	bookmarksRes     agents.BookmarkCleanupResult
 	readLaterBusy    bool
 	readLaterDone    bool
 	readLaterRes     agents.ReadLaterResult
@@ -102,7 +107,8 @@ type Model struct {
 	calendarScroll int
 	wingetScroll   int
 
-	showPkgModal      bool
+	showPkgModal       bool
+	showBookmarkModal  bool
 	pkgSelected       int
 	pkgDetails        map[string]boot.PackageDetail
 	pkgDetailLoading  map[string]bool
@@ -132,7 +138,7 @@ var allPaletteCommands = []paletteCmd{
 	{Key: "c", Title: "3-in-1 SystemCare Deep Clean", Desc: "Clean dev caches (npm, pip, uv) & dumps"},
 	{Key: "1", Title: "Smart Screenshot Sorter", Desc: "Classify & organize screenshots semantically"},
 	{Key: "2", Title: "Downloads Hygiene", Desc: "Categorize top-level Downloads & flag stale files"},
-	{Key: "3", Title: "Browser Bookmark Auditor", Desc: "Auto-detect installed browsers & audit duplicates"},
+	{Key: "3", Title: "Bookmarks Cleaning", Desc: "Remove duplicate URLs & clean messy bookmark titles"},
 	{Key: "4", Title: "Notion Read-Later Digest", Desc: "Browse Notion Read-Later & open Today's Pick"},
 	{Key: "v", Title: "Speak Today's Briefing (Piper)", Desc: "Read hygiene, agenda & headlines aloud"},
 	{Key: "r", Title: "Refresh All Boot Tasks", Desc: "Re-run hygiene, calendar, winget & news"},
@@ -163,13 +169,87 @@ func tickCmd() tea.Cmd {
 }
 
 func (m Model) Init() tea.Cmd {
-	return tea.Batch(
+	cmds := []tea.Cmd{
 		tickCmd(),
 		m.runTempCmd(),
-		m.runCalendarCmd(),
 		m.runWingetCmd(),
 		m.runNewsCmd(),
-	)
+	}
+	if shouldRunCalendar() {
+		cmds = append(cmds, m.runCalendarCmd())
+	} else {
+		st := loadCadenceState()
+		if st.LastCalendarRes != nil {
+			cmds = append(cmds, func() tea.Msg {
+				return calendarDoneMsg(*st.LastCalendarRes)
+			})
+		} else {
+			cmds = append(cmds, func() tea.Msg {
+				return calendarDoneMsg(boot.CalendarResult{})
+			})
+		}
+	}
+	if shouldRunDailyBriefing() {
+		cmds = append(cmds, m.speakBriefingCmd())
+	}
+	return tea.Batch(cmds...)
+}
+
+type tuiCadenceState struct {
+	LastBriefingDate string               `json:"last_briefing_date"`
+	LastCalendarSlot string               `json:"last_calendar_slot"`
+	LastCalendarRes  *boot.CalendarResult `json:"last_calendar_res,omitempty"`
+}
+
+func cadenceStatePath() string {
+	base := os.Getenv("LOCALAPPDATA")
+	if base == "" {
+		base = os.TempDir()
+	}
+	return filepath.Join(base, "DeskPilot", "tui_cadence.json")
+}
+
+func loadCadenceState() tuiCadenceState {
+	var st tuiCadenceState
+	if data, err := os.ReadFile(cadenceStatePath()); err == nil {
+		_ = json.Unmarshal(data, &st)
+	}
+	return st
+}
+
+func saveCadenceState(st tuiCadenceState) {
+	p := cadenceStatePath()
+	_ = os.MkdirAll(filepath.Dir(p), 0755)
+	if data, err := json.Marshal(st); err == nil {
+		_ = os.WriteFile(p, data, 0644)
+	}
+}
+
+func shouldRunDailyBriefing() bool {
+	today := time.Now().Format("2006-01-02")
+	st := loadCadenceState()
+	if st.LastBriefingDate == today {
+		return false
+	}
+	st.LastBriefingDate = today
+	saveCadenceState(st)
+	return true
+}
+
+func shouldRunCalendar() bool {
+	now := time.Now()
+	period := "day"
+	if now.Hour() >= 18 {
+		period = "night"
+	}
+	slot := now.Format("2006-01-02") + "-" + period
+	st := loadCadenceState()
+	if st.LastCalendarSlot == slot {
+		return false
+	}
+	st.LastCalendarSlot = slot
+	saveCadenceState(st)
+	return true
 }
 
 func (m Model) runCalendarCmd() tea.Cmd {
@@ -194,9 +274,9 @@ func (m Model) runScreenshotsCmd() tea.Cmd {
 	}
 }
 
-func (m Model) runBookmarksCmd() tea.Cmd {
+func (m Model) runBookmarksCmd(dryRun bool) tea.Cmd {
 	return func() tea.Msg {
-		return bookmarkDoneMsg(agents.RunBookmarkAudit(context.Background()))
+		return bookmarkDoneMsg(agents.RunBookmarkCleanup(context.Background(), dryRun))
 	}
 }
 
@@ -335,6 +415,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case calendarDoneMsg:
 		m.calendarLoading = false
 		m.calendarRes = boot.CalendarResult(msg)
+		st := loadCadenceState()
+		resCopy := m.calendarRes
+		st.LastCalendarRes = &resCopy
+		saveCadenceState(st)
 	case systemCareDoneMsg:
 		m.systemCareBusy = false
 		m.systemCareDone = true
@@ -348,15 +432,21 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case bookmarkDoneMsg:
 		m.bookmarksBusy = false
 		m.bookmarksDone = true
-		m.bookmarksRes = agents.BookmarkAuditResult(msg)
-		var names []string
-		for _, b := range m.bookmarksRes.Browsers {
-			names = append(names, fmt.Sprintf("%s:%d", b.Browser, b.Total))
+		m.bookmarksRes = agents.BookmarkCleanupResult(msg)
+		if m.bookmarksRes.DryRun {
+			m.showBookmarkModal = true
+			if len(m.bookmarksRes.BrowsersModified) == 0 {
+				m.agentStatus = "Bookmarks audit: already clean (0 issues)"
+			} else {
+				m.agentStatus = fmt.Sprintf("Bookmarks audit [%s] • %d dupes, %d messy titles", strings.Join(m.bookmarksRes.BrowsersModified, ", "), m.bookmarksRes.DuplicatesRemoved, m.bookmarksRes.TitlesCleaned)
+			}
+			return m, nil
 		}
-		if len(names) == 0 {
-			m.agentStatus = "Bookmarks: no supported browsers detected"
+		m.showBookmarkModal = false
+		if len(m.bookmarksRes.BrowsersModified) == 0 {
+			m.agentStatus = "Bookmarks: already clean (0 changes)"
 		} else {
-			m.agentStatus = fmt.Sprintf("Bookmarks [%s] • %d dupes", strings.Join(names, ", "), m.bookmarksRes.TotalDuplicates)
+			m.agentStatus = fmt.Sprintf("Bookmarks [%s] • %d dupes removed, %d titles cleaned", strings.Join(m.bookmarksRes.BrowsersModified, ", "), m.bookmarksRes.DuplicatesRemoved, m.bookmarksRes.TitlesCleaned)
 		}
 	case pkgDetailMsg:
 		d := boot.PackageDetail(msg)
@@ -471,6 +561,22 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 
+		if m.showBookmarkModal {
+			switch msg.String() {
+			case "esc", "q", "n", "N":
+				m.showBookmarkModal = false
+				return m, nil
+			case "enter", "y", "Y":
+				if len(m.bookmarksRes.BrowsersModified) > 0 && !m.bookmarksBusy {
+					m.bookmarksBusy = true
+					m.agentStatus = "Cleaning bookmarks..."
+					return m, tea.Batch(tickCmd(), m.runBookmarksCmd(false))
+				}
+				m.showBookmarkModal = false
+				return m, nil
+			}
+			return m, nil
+		}
 		if m.showReadLaterModal {
 			switch msg.String() {
 			case "esc", "q":
@@ -612,9 +718,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if !m.bookmarksBusy {
 				m.bookmarksBusy = true
 				m.agentStatus = "Auditing bookmarks across installed browsers..."
-				return m, tea.Batch(tickCmd(), m.runBookmarksCmd())
+				return m, tea.Batch(tickCmd(), m.runBookmarksCmd(true))
 			}
 		case "4":
+			m.showPkgModal = true
+			return m, nil
+		case "5":
 			m.showReadLaterModal = true
 			m.readLaterSelected = 0
 			if !m.readLaterBusy && !m.readLaterDone {
@@ -797,7 +906,11 @@ func (m Model) View() string {
 		modeLabel = "DRY-RUN"
 		modeColor = orange
 	}
-	modePill := lipgloss.NewStyle().
+	headerStatus := lipgloss.NewStyle().Foreground(green).Background(bgCanvas).Render("● Ready")
+	if m.langsmithActive {
+		headerStatus += lipgloss.NewStyle().Foreground(muted).Background(bgCanvas).Render(" • LangSmith")
+	}
+	modePill := headerStatus + canvasSp + canvasSp + lipgloss.NewStyle().
 		Foreground(bgCanvas).
 		Background(modeColor).
 		Bold(true).
@@ -940,30 +1053,35 @@ func (m Model) View() string {
 	leftColGap := lipgloss.NewStyle().Background(bgCanvas).Width(leftW + 1).Render("")
 	leftCol := lipgloss.JoinVertical(lipgloss.Left, pipelineCard, leftColGap, newsCard)
 
-	// --- RIGHT COLUMN: 1. System Hygiene (Startup + 3-in-1 SystemCare) ---
+	// --- RIGHT COLUMN: 1. System Hygiene & Storage Metrics ---
 	var hygLines []string
-	hygLines = append(hygLines, titleStyle.Render("◈ SYSTEM HYGIENE"))
+	hygLines = append(hygLines, titleStyle.Render("◈ SYSTEM HYGIENE & STORAGE METRICS"))
 	if m.tempLoading {
-		hygLines = append(hygLines, warnCard.Render(sp+" Scanning temporary files..."))
+		hygLines = append(hygLines, mutedCard.Render("Status:")+cardSp+warnCard.Render(sp+" Scanning temporary files..."))
 	} else if m.tempRes.Err != nil {
-		hygLines = append(hygLines, warnCard.Render("Error: "+m.tempRes.Err.Error()))
+		hygLines = append(hygLines, mutedCard.Render("Status:")+cardSp+warnCard.Render("Error: "+m.tempRes.Err.Error()))
 	} else {
-		verb := "Cleaned:"
+		statusBadge := okCard.Render("● Cleared")
 		if m.tempRes.DryRun {
-			verb = "Eligible:"
+			statusBadge = warnCard.Render("● Dry-Run")
 		}
-		line1 := okCard.Render(verb) + cardSp +
-			textCard.Render(fmt.Sprintf("%d files (%s)", m.tempRes.FilesRemoved, boot.FormatBytes(m.tempRes.BytesFreed))) +
-			cardSp + mutedCard.Render(fmt.Sprintf("• %dms", m.tempRes.Duration.Milliseconds()))
-		var line2 string
 		if m.systemCareBusy {
-			line2 = warnCard.Render(sp + " Running 3-in-1 SystemCare Deep Clean...")
-		} else if m.systemCareDone {
-			line2 = okCard.Render("Deep Clean:") + cardSp + textCard.Render(fmt.Sprintf("%d files (%s)", m.systemCareRes.FilesCleaned, boot.FormatBytes(m.systemCareRes.BytesFreed)))
-		} else {
-			line2 = mutedCard.Render("Press [c] for 3-in-1 SystemCare Deep Clean")
+			statusBadge = warnCard.Render(sp + " Deep Cleaning...")
 		}
-		hygLines = append(hygLines, line1, line2)
+		totalFiles := m.tempRes.FilesRemoved + m.systemCareRes.FilesCleaned
+		totalBytes := m.tempRes.BytesFreed + m.systemCareRes.BytesFreed
+		hygLines = append(hygLines, mutedCard.Render("Status:")+cardSp+statusBadge)
+		hygLines = append(hygLines, mutedCard.Render("Cleaned:")+cardSp+textCard.Render(fmt.Sprintf("%d files (%s)", totalFiles, boot.FormatBytes(totalBytes))))
+
+		freeGB, totalGB, usedPct := getDiskUsageGB("C:\\")
+		if totalGB > 0 {
+			barW := 16
+			filled := min(barW, max(0, (usedPct*barW)/100))
+			bar := lipgloss.NewStyle().Foreground(orange).Background(bgCard).Render(strings.Repeat("#", filled)) +
+				mutedCard.Render(strings.Repeat("-", barW-filled))
+			hygLines = append(hygLines, mutedCard.Render("Disk:  ")+cardSp+textCard.Render("[")+bar+textCard.Render("]")+cardSp+okCard.Render(fmt.Sprintf("%d%% used", usedPct)))
+			hygLines = append(hygLines, mutedCard.Render("Space: ")+cardSp+okCard.Render(fmt.Sprintf("%.1f GB free", freeGB))+cardSp+mutedCard.Render(fmt.Sprintf("of %.1f GB", totalGB)))
+		}
 	}
 	hygieneCard := cardBase.Width(rightW).Height(hygieneH).MaxHeight(hygieneH + 2).Render(strings.Join(hygLines, "\n"))
 
@@ -1071,7 +1189,7 @@ func (m Model) View() string {
 			if m.bookmarksBusy {
 				statusText = warnCard.Render(sp + " Auditing")
 			} else if m.bookmarksDone {
-				statusText = okCard.Render(fmt.Sprintf("✓ %d (%d br)", m.bookmarksRes.TotalBookmarks, len(m.bookmarksRes.Browsers)))
+				statusText = okCard.Render(fmt.Sprintf("✓ -%d dupes, %d titles", m.bookmarksRes.DuplicatesRemoved, m.bookmarksRes.TitlesCleaned))
 			} else {
 				statusText = okCard.Render("Ready")
 			}
@@ -1087,10 +1205,14 @@ func (m Model) View() string {
 		row := keyBadge + cardSp + textCard.Render(truncate(ag.Name, rightW-18)) + cardSp + statusText
 		agLines = append(agLines, row)
 	}
-	agentCard := cardBase.Width(rightW).Height(agentH).Render(strings.Join(agLines, "\n"))
+
 
 	rightColGap := lipgloss.NewStyle().Background(bgCanvas).Width(rightW + 1).Render("")
-	rightCol := lipgloss.JoinVertical(lipgloss.Left, hygieneCard, rightColGap, calendarCard, rightColGap, wingetCard, rightColGap, agentCard)
+	rightCol := lipgloss.JoinVertical(lipgloss.Left, hygieneCard, rightColGap, calendarCard, rightColGap, wingetCard)
+	if lh, rh := lipgloss.Height(leftCol), lipgloss.Height(rightCol); rh < lh {
+		pad := lipgloss.NewStyle().Background(bgCanvas).Width(rightW + 1).Height(lh - rh).Render("")
+		rightCol = lipgloss.JoinVertical(lipgloss.Left, rightCol, pad)
+	}
 
 	// Paint the vertical column gap across the full bento height so terminal transparency never bleeds through.
 	colGap := lipgloss.NewStyle().Background(bgCanvas).Width(2).Height(actualRightTotalH).Render("")
@@ -1118,21 +1240,30 @@ func (m Model) View() string {
 	rightHints := strings.Join([]string{
 		hint("ctrl+k", "commands"),
 		hint("tab", "focus"),
-		hint("u", "updates"),
-		hint("v", "briefing"),
-		hint("q", "quit"),
 	}, dotSep)
 
-	barGapW := totalW - lipgloss.Width(leftStatus) - lipgloss.Width(rightHints) - 4
-	if barGapW < 2 {
-		barGapW = 2
+	hotkeyItem := func(k, label string, col lipgloss.Color) string {
+		return lipgloss.NewStyle().Foreground(col).Bold(true).Background(bgCard).Render("["+k+"]") +
+			cardSp +
+			textCard.Render(label)
 	}
-	barGap := lipgloss.NewStyle().Background(bgCard).Width(barGapW).Render("")
+	hkDiv := lipgloss.NewStyle().Foreground(borderCol).Background(bgCard).Render(" │ ")
+	hotkeysLine := mutedCard.Render("Hotkeys:") + cardSp + strings.Join([]string{
+		hotkeyItem("1", "Screenshots", gold),
+		hotkeyItem("2", "Downloads", gold),
+		hotkeyItem("3", "Bookmarks", gold),
+		hotkeyItem("4", "Winget", gold),
+		hotkeyItem("5", "Read Later", gold),
+		hotkeyItem("6", "SystemCare", gold),
+		hotkeyItem("0/Q", "Exit", lipgloss.Color("#F85149")),
+	}, cardSp) + hkDiv + rightHints
+
 	dock := lipgloss.NewStyle().
 		Background(bgCard).
 		Padding(0, 2).
 		Width(totalW).
-		Render(leftStatus + barGap + rightHints)
+		MaxHeight(1).
+		Render(hotkeysLine)
 
 	var content string
 	if spacerRows > 0 {
@@ -1153,6 +1284,9 @@ func (m Model) View() string {
 			content,
 			lipgloss.WithWhitespaceBackground(bgCanvas),
 		)
+	}
+	if m.showBookmarkModal {
+		content = m.renderBookmarkModal(m.width, m.height, bgCanvas, bgCard, borderCol, gold, orange, green, muted, textCol)
 	}
 	if m.showReadLaterModal {
 		content = m.renderReadLaterModal(m.width, m.height, bgCanvas, bgCard, borderCol, gold, orange, blue, green, muted, textCol)
@@ -1187,6 +1321,66 @@ func (m Model) View() string {
 		content,
 		lipgloss.WithWhitespaceBackground(bgCanvas),
 	)
+}
+
+func getDiskUsageGB(root string) (freeGB, totalGB float64, usedPct int) {
+	k32 := syscall.NewLazyDLL("kernel32.dll")
+	proc := k32.NewProc("GetDiskFreeSpaceExW")
+	ptr, err := syscall.UTF16PtrFromString(root)
+	if err != nil {
+		return 0, 0, 0
+	}
+	var freeBytes, totalBytes, totalFree uint64
+	r1, _, _ := proc.Call(
+		uintptr(unsafe.Pointer(ptr)),
+		uintptr(unsafe.Pointer(&freeBytes)),
+		uintptr(unsafe.Pointer(&totalBytes)),
+		uintptr(unsafe.Pointer(&totalFree)),
+	)
+	if r1 == 0 || totalBytes == 0 {
+		return 0, 0, 0
+	}
+	const gb = 1024 * 1024 * 1024
+	freeGB = float64(freeBytes) / gb
+	totalGB = float64(totalBytes) / gb
+	usedPct = int(((totalBytes - freeBytes) * 100) / totalBytes)
+	return freeGB, totalGB, usedPct
+}
+
+func (m Model) renderBookmarkModal(winW, winH int, bgCanvas, bgCard, borderCol, gold, orange, green, muted, textCol lipgloss.Color) string {
+	boxW := min(64, max(44, winW-8))
+	title := lipgloss.NewStyle().Foreground(gold).Bold(true).Background(bgCard).Render("Bookmarks Cleaning — Audit")
+
+	var body []string
+	body = append(body, title, "")
+	if len(m.bookmarksRes.BrowsersModified) == 0 {
+		body = append(body, lipgloss.NewStyle().Foreground(green).Background(bgCard).Render("✓ All detected Chromium bookmarks are already clean."))
+		body = append(body, "")
+		body = append(body, lipgloss.NewStyle().Foreground(muted).Background(bgCard).Render("[Enter / Esc] Close"))
+	} else {
+		body = append(body, lipgloss.NewStyle().Foreground(textCol).Background(bgCard).Render(
+			fmt.Sprintf("Browsers: %s", strings.Join(m.bookmarksRes.BrowsersModified, ", ")),
+		))
+		body = append(body, lipgloss.NewStyle().Foreground(orange).Background(bgCard).Render(
+			fmt.Sprintf("• Duplicate URLs found: %d", m.bookmarksRes.DuplicatesRemoved),
+		))
+		body = append(body, lipgloss.NewStyle().Foreground(orange).Background(bgCard).Render(
+			fmt.Sprintf("• Messy titles found:   %d", m.bookmarksRes.TitlesCleaned),
+		))
+		body = append(body, "")
+		body = append(body, lipgloss.NewStyle().Foreground(textCol).Background(bgCard).Render("Clean up now? (.bak backup will be saved)"))
+		body = append(body, lipgloss.NewStyle().Foreground(muted).Background(bgCard).Render("[Enter / y] Clean up now   [Esc / n] Cancel"))
+	}
+
+	box := lipgloss.NewStyle().
+		Width(boxW).
+		Padding(1, 2).
+		Background(bgCard).
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(borderCol).
+		Render(strings.Join(body, "\n"))
+
+	return lipgloss.Place(winW, winH, lipgloss.Center, lipgloss.Center, box, lipgloss.WithWhitespaceBackground(bgCanvas))
 }
 
 func (m Model) renderPaletteModal(winW, winH int, bgCanvas, bgCard, borderCol, gold, orange, muted, textCol lipgloss.Color) string {

@@ -91,6 +91,133 @@ func RunBookmarkAudit(ctx context.Context) BookmarkAuditResult {
 	return res
 }
 
+type BookmarkCleanupResult struct {
+	BrowsersModified  []string
+	DuplicatesRemoved int
+	TitlesCleaned     int
+	DryRun            bool
+	Duration          time.Duration
+}
+
+// RunBookmarkCleanup removes duplicate URLs and cleans messy whitespace in titles
+// for Chromium-based browsers (Chrome, Edge, Brave, Vivaldi).
+// When dryRun is false, a .bak copy is written before modifying each Bookmarks file.
+func RunBookmarkCleanup(ctx context.Context, dryRun bool) BookmarkCleanupResult {
+	start := time.Now()
+	tracer := otel.Tracer("deskpilot.agents")
+	_, span := tracer.Start(ctx, "browser_bookmark_cleanup")
+	defer span.End()
+
+	res := BookmarkCleanupResult{DryRun: dryRun}
+	localAppData := os.Getenv("LOCALAPPDATA")
+
+	chromiumTargets := []struct {
+		Name string
+		Path string
+	}{
+		{"Chrome", filepath.Join(localAppData, "Google", "Chrome", "User Data", "Default", "Bookmarks")},
+		{"Edge", filepath.Join(localAppData, "Microsoft", "Edge", "User Data", "Default", "Bookmarks")},
+		{"Brave", filepath.Join(localAppData, "BraveSoftware", "Brave-Browser", "User Data", "Default", "Bookmarks")},
+		{"Vivaldi", filepath.Join(localAppData, "Vivaldi", "User Data", "Default", "Bookmarks")},
+	}
+
+	for _, b := range chromiumTargets {
+		dups, titles, changed, ok := cleanChromiumBookmarks(b.Path, dryRun)
+		if !ok || !changed {
+			continue
+		}
+		res.BrowsersModified = append(res.BrowsersModified, b.Name)
+		res.DuplicatesRemoved += dups
+		res.TitlesCleaned += titles
+	}
+
+	res.Duration = time.Since(start)
+	span.SetAttributes(
+		attribute.Int("bookmarks.duplicates_removed", res.DuplicatesRemoved),
+		attribute.Int("bookmarks.titles_cleaned", res.TitlesCleaned),
+		attribute.Bool("bookmarks.dry_run", dryRun),
+	)
+	return res
+}
+
+func cleanBookmarkTitle(title string) string {
+	return strings.Join(strings.Fields(strings.TrimSpace(title)), " ")
+}
+
+func cleanChromiumBookmarks(path string, dryRun bool) (dupsRemoved int, titlesCleaned int, changed bool, ok bool) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return 0, 0, false, false
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(data, &doc); err != nil {
+		return 0, 0, false, false
+	}
+	roots, exists := doc["roots"].(map[string]any)
+	if !exists {
+		return 0, 0, false, false
+	}
+
+	seen := make(map[string]bool)
+	var walk func(node map[string]any)
+	walk = func(node map[string]any) {
+		childrenRaw, hasChildren := node["children"].([]any)
+		if !hasChildren {
+			return
+		}
+		kept := make([]any, 0, len(childrenRaw))
+		for _, item := range childrenRaw {
+			child, isMap := item.(map[string]any)
+			if !isMap {
+				kept = append(kept, item)
+				continue
+			}
+			typ, _ := child["type"].(string)
+			rawURL, _ := child["url"].(string)
+			if typ == "url" && rawURL != "" {
+				norm := strings.TrimRight(strings.ToLower(rawURL), "/")
+				if seen[norm] {
+					dupsRemoved++
+					changed = true
+					continue
+				}
+				seen[norm] = true
+
+				if name, hasName := child["name"].(string); hasName {
+					cleaned := cleanBookmarkTitle(name)
+					if cleaned != name && cleaned != "" {
+						child["name"] = cleaned
+						titlesCleaned++
+						changed = true
+					}
+				}
+			}
+			walk(child)
+			kept = append(kept, child)
+		}
+		node["children"] = kept
+	}
+
+	for _, rootVal := range roots {
+		if rootMap, isMap := rootVal.(map[string]any); isMap {
+			walk(rootMap)
+		}
+	}
+
+	if changed && !dryRun {
+		_ = os.WriteFile(path+".bak", data, 0644)
+		out, err := json.MarshalIndent(doc, "", "   ")
+		if err != nil {
+			return dupsRemoved, titlesCleaned, false, false
+		}
+		if err := os.WriteFile(path, out, 0644); err != nil {
+			return dupsRemoved, titlesCleaned, false, false
+		}
+	}
+
+	return dupsRemoved, titlesCleaned, changed, true
+}
+
 type chromiumNode struct {
 	Type     string         `json:"type"`
 	URL      string         `json:"url"`
