@@ -72,10 +72,11 @@ type Model struct {
 	height     int
 
 	spinIdx         int
-	tempLoading     bool
-	calendarLoading bool
-	wingetLoading   bool
-	newsLoading     bool
+	tempLoading         bool
+	calendarLoading     bool
+	wingetLoading       bool
+	newsLoading         bool
+	pendingAutoBriefing bool
 
 	tempRes     boot.TempCleanResult
 	calendarRes boot.CalendarResult
@@ -153,10 +154,11 @@ func NewModel(cfg *config.Config, configPath string, dryRun, langsmithActive boo
 		langsmithActive:  langsmithActive,
 		width:            120,
 		height:           36,
-		tempLoading:      true,
-		calendarLoading:  true,
-		wingetLoading:    true,
-		newsLoading:      true,
+		tempLoading:         true,
+		calendarLoading:     true,
+		wingetLoading:       true,
+		newsLoading:         true,
+		pendingAutoBriefing: shouldRunDailyBriefing(),
 		now:              time.Now(),
 		pkgDetails:       make(map[string]boot.PackageDetail),
 		pkgDetailLoading: make(map[string]bool),
@@ -189,9 +191,6 @@ func (m Model) Init() tea.Cmd {
 				return calendarDoneMsg(boot.CalendarResult{})
 			})
 		}
-	}
-	if shouldRunDailyBriefing() {
-		cmds = append(cmds, m.speakBriefingCmd())
 	}
 	return tea.Batch(cmds...)
 }
@@ -491,12 +490,24 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tempDoneMsg:
 		m.tempLoading = false
 		m.tempRes = boot.TempCleanResult(msg)
+		if m.pendingAutoBriefing && !m.wingetLoading && !m.newsLoading && !m.calendarLoading {
+			m.pendingAutoBriefing = false
+			return m, m.speakBriefingCmd()
+		}
 	case wingetDoneMsg:
 		m.wingetLoading = false
 		m.wingetRes = boot.WingetResult(msg)
+		if m.pendingAutoBriefing && !m.tempLoading && !m.newsLoading && !m.calendarLoading {
+			m.pendingAutoBriefing = false
+			return m, m.speakBriefingCmd()
+		}
 	case newsDoneMsg:
 		m.newsLoading = false
 		m.newsRes = boot.NewsResult(msg)
+		if m.pendingAutoBriefing && !m.tempLoading && !m.wingetLoading && !m.calendarLoading {
+			m.pendingAutoBriefing = false
+			return m, m.speakBriefingCmd()
+		}
 	case downloadsDoneMsg:
 		m.downloadsBusy = false
 		m.downloadsDone = true

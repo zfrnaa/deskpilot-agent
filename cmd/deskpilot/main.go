@@ -81,4 +81,12 @@ func runHeadless(cfg *config.Config, loadedPath string, dryRun, langsmithActive 
 		fmt.Printf("[WINGET] %d upgrades available in %dms\n", len(wingetRes.Updates), wingetRes.Duration.Milliseconds())
 	}
 	fmt.Printf("[NEWS]   %d headlines fetched in %dms\n", len(newsRes.Items), newsRes.Duration.Milliseconds())
+
+	if !dryRun {
+		toastBody := fmt.Sprintf("Temp: %d files (%s) | Winget: %d updates | News: %d headlines",
+			tempRes.FilesRemoved, boot.FormatBytes(tempRes.BytesFreed), len(wingetRes.Updates), len(newsRes.Items))
+		if err := boot.SendBootToast("DeskPilot", toastBody); err != nil {
+			fmt.Fprintf(os.Stderr, "[TOAST] error: %v\n", err)
+		}
+	}
 }
