@@ -161,22 +161,43 @@ func unzip(src, dest string) error {
 	}
 	defer r.Close()
 
-	cleanDest := filepath.Clean(dest) + string(os.PathSeparator)
+	absDest, err := filepath.Abs(dest)
+	if err != nil {
+		return err
+	}
+
 	for _, f := range r.File {
-		target := filepath.Join(dest, f.Name)
-		if !strings.HasPrefix(filepath.Clean(target)+string(os.PathSeparator), cleanDest) && filepath.Clean(target) != filepath.Clean(dest) {
+		entryName := filepath.Clean(f.Name)
+		if filepath.IsAbs(entryName) {
 			continue
 		}
+		if entryName == ".." || strings.HasPrefix(entryName, ".."+string(os.PathSeparator)) {
+			continue
+		}
+
+		target := filepath.Join(absDest, entryName)
+		absTarget, err := filepath.Abs(target)
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(absDest, absTarget)
+		if err != nil {
+			return err
+		}
+		if rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+			continue
+		}
+
 		if f.FileInfo().IsDir() {
-			_ = os.MkdirAll(target, 0o755)
+			_ = os.MkdirAll(absTarget, 0o755)
 			continue
 		}
-		_ = os.MkdirAll(filepath.Dir(target), 0o755)
+		_ = os.MkdirAll(filepath.Dir(absTarget), 0o755)
 		rc, err := f.Open()
 		if err != nil {
 			return err
 		}
-		out, err := os.Create(target)
+		out, err := os.Create(absTarget)
 		if err != nil {
 			rc.Close()
 			return err
