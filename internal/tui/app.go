@@ -119,8 +119,9 @@ type Model struct {
 	pkgUpgradeStatus  string
 	pkgUpgradedAny    bool
 
-	showReadLaterModal bool
-	readLaterSelected  int
+	showReadLaterModal  bool
+	readLaterSelected   int
+	showSystemCareModal bool
 
 	showPalette     bool
 	paletteQuery    string
@@ -226,12 +227,17 @@ func saveCadenceState(st tuiCadenceState) {
 }
 
 func shouldRunDailyBriefing() bool {
-	today := time.Now().Format("2006-01-02")
+	now := time.Now()
+	period := "day"
+	if now.Hour() >= 18 {
+		period = "night"
+	}
+	slot := now.Format("2006-01-02") + "-" + period
 	st := loadCadenceState()
-	if st.LastBriefingDate == today {
+	if st.LastBriefingDate == slot {
 		return false
 	}
-	st.LastBriefingDate = today
+	st.LastBriefingDate = slot
 	saveCadenceState(st)
 	return true
 }
@@ -577,6 +583,21 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, nil
 		}
+		if m.showSystemCareModal {
+			switch msg.String() {
+			case "esc", "q", "enter":
+				m.showSystemCareModal = false
+				return m, nil
+			case "r":
+				if !m.systemCareBusy {
+					m.systemCareBusy = true
+					m.agentStatus = "Running 3-in-1 SystemCare Deep Clean..."
+					return m, tea.Batch(tickCmd(), m.runSystemCareCmd())
+				}
+				return m, nil
+			}
+			return m, nil
+		}
 		if m.showReadLaterModal {
 			switch msg.String() {
 			case "esc", "q":
@@ -696,12 +717,14 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.wingetScroll = 0
 			m.voiceStatus = ""
 			return m, tea.Batch(tickCmd(), m.runTempCmd(), m.runCalendarCmd(), m.runWingetCmd(), m.runNewsCmd())
-		case "c":
+		case "6", "c":
+			m.showSystemCareModal = true
 			if !m.systemCareBusy {
 				m.systemCareBusy = true
 				m.agentStatus = "Running 3-in-1 SystemCare Deep Clean..."
 				return m, tea.Batch(tickCmd(), m.runSystemCareCmd())
 			}
+			return m, nil
 		case "1":
 			if !m.screenshotsBusy {
 				m.screenshotsBusy = true
@@ -1288,6 +1311,17 @@ func (m Model) View() string {
 	if m.showBookmarkModal {
 		content = m.renderBookmarkModal(m.width, m.height, bgCanvas, bgCard, borderCol, gold, orange, green, muted, textCol)
 	}
+	if m.showSystemCareModal {
+		content = m.renderSystemCareModal(m.width, m.height, bgCanvas, bgCard, borderCol, gold, orange, green, muted, textCol)
+		return lipgloss.Place(
+			m.width,
+			m.height,
+			lipgloss.Center,
+			lipgloss.Center,
+			content,
+			lipgloss.WithWhitespaceBackground(bgCanvas),
+		)
+	}
 	if m.showReadLaterModal {
 		content = m.renderReadLaterModal(m.width, m.height, bgCanvas, bgCard, borderCol, gold, orange, blue, green, muted, textCol)
 		return lipgloss.Place(
@@ -1784,4 +1818,68 @@ func truncate(s string, max int) string {
 		return s
 	}
 	return string(r[:max-3]) + "..."
+}
+
+func (m Model) renderSystemCareModal(w, h int, bgCanvas, bgCard, borderCol, gold, orange, green, muted, textCol lipgloss.Color) string {
+	modalW := min(68, max(44, w-12))
+	titleStyle := lipgloss.NewStyle().Foreground(gold).Background(bgCard).Bold(true)
+	mutedStyle := lipgloss.NewStyle().Foreground(muted).Background(bgCard)
+	textStyle := lipgloss.NewStyle().Foreground(textCol).Background(bgCard)
+	warnStyle := lipgloss.NewStyle().Foreground(orange).Background(bgCard)
+	okStyle := lipgloss.NewStyle().Foreground(green).Background(bgCard)
+	sp := lipgloss.NewStyle().Background(bgCard).Render(" ")
+
+	var lines []string
+	lines = append(lines, titleStyle.Render("3-in-1 SystemCare Deep Clean"))
+	lines = append(lines, mutedStyle.Render("Dev caches (npm, pip, uv), memory dumps & browser caches"))
+	lines = append(lines, mutedStyle.Render(strings.Repeat("─", modalW-6)))
+
+	if m.systemCareBusy {
+		lines = append(lines, warnStyle.Render("⏳ Running SystemCare Deep Clean..."))
+		lines = append(lines, mutedStyle.Render("Scanning and cleaning target directories..."))
+	} else {
+		mode := okStyle.Render("Live Clean")
+		if m.systemCareRes.DryRun {
+			mode = warnStyle.Render("Dry-Run")
+		}
+		lines = append(lines, mutedStyle.Render("Mode:     ")+sp+mode)
+		lines = append(lines, mutedStyle.Render("Duration: ")+sp+textStyle.Render(m.systemCareRes.Duration.Round(time.Millisecond).String()))
+		lines = append(lines, mutedStyle.Render("Cleaned:  ")+sp+okStyle.Render(fmt.Sprintf("%d files (%s)", m.systemCareRes.FilesCleaned, boot.FormatBytes(m.systemCareRes.BytesFreed))))
+
+		if len(m.systemCareRes.Categories) > 0 {
+			lines = append(lines, "")
+			lines = append(lines, mutedStyle.Render("Breakdown by category:"))
+			var keys []string
+			for k := range m.systemCareRes.Categories {
+				keys = append(keys, k)
+			}
+			for i := 0; i < len(keys); i++ {
+				for j := i + 1; j < len(keys); j++ {
+					if keys[j] < keys[i] {
+						keys[i], keys[j] = keys[j], keys[i]
+					}
+				}
+			}
+			for _, k := range keys {
+				b := m.systemCareRes.Categories[k]
+				lines = append(lines, mutedStyle.Render("  • ")+textStyle.Render(fmt.Sprintf("%-18s %s", k, boot.FormatBytes(b))))
+			}
+		} else {
+			lines = append(lines, "")
+			lines = append(lines, mutedStyle.Render("No cleanable files found in SystemCare targets."))
+		}
+	}
+
+	lines = append(lines, mutedStyle.Render(strings.Repeat("─", modalW-6)))
+	lines = append(lines, mutedStyle.Render("[R] Re-run   [Esc/Enter] Close"))
+
+	box := lipgloss.NewStyle().
+		Width(modalW).
+		Background(bgCard).
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(borderCol).
+		BorderBackground(bgCanvas).
+		Padding(1, 2).
+		Render(strings.Join(lines, "\n"))
+	return box
 }
