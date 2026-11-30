@@ -2,17 +2,10 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from deskpilot.boot_tasks import (
-    BookmarkAuditResult,
-    CalendarAgendaResult,
-    TempCleanResult,
-    WingetUpdateResult,
-)
-from deskpilot.boot_tasks.calendar_briefing import CalendarEventItem
 from deskpilot.config import VoiceConfig
-from deskpilot.state import BootState
 from deskpilot.voice import (
     speak_in_background,
     speak_text_sync,
@@ -24,13 +17,13 @@ from deskpilot.voice import (
 
 
 def test_summarize_boot_full():
-    state = BootState(
-        system_hygiene=TempCleanResult(bytes_freed=52428800),  # 50 MB
-        winget_updates=WingetUpdateResult(total_count=16),
-        calendar_agenda=CalendarAgendaResult(
+    state = SimpleNamespace(
+        system_hygiene=SimpleNamespace(bytes_freed=52428800),  # 50 MB
+        winget_updates=SimpleNamespace(total_count=16),
+        calendar_agenda=SimpleNamespace(
             is_configured=True,
             events=[
-                CalendarEventItem(
+                SimpleNamespace(
                     id="e1",
                     summary="Design Review",
                     start_time="02:30 PM",
@@ -47,10 +40,10 @@ def test_summarize_boot_full():
 
 
 def test_summarize_boot_clean_state():
-    state = BootState(
-        system_hygiene=TempCleanResult(bytes_freed=0),
-        winget_updates=WingetUpdateResult(total_count=0),
-        calendar_agenda=CalendarAgendaResult(is_configured=True, events=[]),
+    state = SimpleNamespace(
+        system_hygiene=SimpleNamespace(bytes_freed=0),
+        winget_updates=SimpleNamespace(total_count=0),
+        calendar_agenda=SimpleNamespace(is_configured=True, events=[]),
     )
     summary = summarize_boot_for_voice(state)
     assert "Temporary files are completely clean" in summary
@@ -59,7 +52,8 @@ def test_summarize_boot_clean_state():
 
 
 def test_summarize_bookmarks():
-    res = BookmarkAuditResult(
+    res = SimpleNamespace(
+        error=None,
         total_bookmarks=42,
         noisy_count=2,
         duplicate_groups_count=3,
@@ -69,7 +63,8 @@ def test_summarize_bookmarks():
     assert "2 tracking or noisy links" in summary
     assert "3 duplicate groups" in summary
 
-    clean_res = BookmarkAuditResult(
+    clean_res = SimpleNamespace(
+        error=None,
         total_bookmarks=10,
         noisy_count=0,
         duplicate_groups_count=0,

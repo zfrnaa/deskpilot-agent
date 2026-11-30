@@ -273,26 +273,21 @@ def speak_in_background(text: str, voice_cfg: VoiceConfig) -> threading.Thread |
 
 def summarize_boot_for_voice(state: BootState) -> str:
     """Format BootState findings into a natural, conversational spoken briefing."""
-    from deskpilot.boot_tasks import (
-        CalendarAgendaResult,
-        TempCleanResult,
-        WingetUpdateResult,
-    )
     from deskpilot.state import format_bytes
 
     parts: list[str] = ["Good day, here is your system briefing."]
 
     # 1. System hygiene
-    sh = state.system_hygiene
-    if isinstance(sh, TempCleanResult):
+    sh = getattr(state, "system_hygiene", None)
+    if sh is not None and hasattr(sh, "bytes_freed"):
         if sh.bytes_freed > 0:
             parts.append(f"Cleaned {format_bytes(sh.bytes_freed)} from temporary files.")
         else:
             parts.append("Temporary files are completely clean.")
 
     # 2. Winget updates
-    wu = state.winget_updates
-    if isinstance(wu, WingetUpdateResult):
+    wu = getattr(state, "winget_updates", None)
+    if wu is not None and hasattr(wu, "total_count"):
         if wu.total_count == 1:
             parts.append("1 software package update is available.")
         elif wu.total_count > 1:
@@ -301,8 +296,8 @@ def summarize_boot_for_voice(state: BootState) -> str:
             parts.append("All system packages are fully up to date.")
 
     # 3. Calendar agenda
-    ca = state.calendar_agenda
-    if isinstance(ca, CalendarAgendaResult) and ca.is_configured:
+    ca = getattr(state, "calendar_agenda", None)
+    if ca is not None and getattr(ca, "is_configured", False):
         if ca.events:
             first_event = ca.events[0]
             if first_event.start_time:
