@@ -37,6 +37,7 @@ var (
 	procCloseHandle               = kernel32.NewProc("CloseHandle")
 	procQueryFullProcessImageName = kernel32.NewProc("QueryFullProcessImageNameW")
 	procGetForegroundWindow       = user32.NewProc("GetForegroundWindow")
+	procIsZoomed                  = user32.NewProc("IsZoomed")
 	procGetWindowRect             = user32.NewProc("GetWindowRect")
 	procGetSystemMetrics          = user32.NewProc("GetSystemMetrics")
 	procGetWindowThreadProcessId  = user32.NewProc("GetWindowThreadProcessId")
@@ -79,6 +80,7 @@ var nonGameFullscreenProcesses = map[string]bool{
 	"msedge.exe":              true,
 	"firefox.exe":             true,
 	"floorp.exe":              true,
+	"luma.exe":                true,
 	"brave.exe":               true,
 	"opera.exe":               true,
 	"code.exe":                true,
@@ -268,6 +270,9 @@ func detectActiveGame(knownGames []string) string {
 func detectFullscreenForegroundGame() string {
 	hwnd, _, _ := procGetForegroundWindow.Call()
 	if hwnd == 0 {
+		return ""
+	}
+	if zoomed, _, _ := procIsZoomed.Call(hwnd); zoomed != 0 {
 		return ""
 	}
 
