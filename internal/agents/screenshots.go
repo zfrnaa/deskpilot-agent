@@ -77,7 +77,7 @@ func RunScreenshotSorter(ctx context.Context, cfg config.ScreenshotsConfig, dryR
 		apiKey = os.Getenv("GOOGLE_API_KEY")
 	}
 	if apiKey != "" {
-		res.Provider = "gemini-2.5-flash"
+		res.Provider = "gemini-3.8-flash"
 	} else {
 		res.Provider = "local-heuristic"
 	}
@@ -158,7 +158,7 @@ func classifyWithGemini(ctx context.Context, apiKey, filePath, mimeType string) 
 	}
 
 	body, _ := json.Marshal(payload)
-	url := fmt.Sprintf("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=%s", apiKey)
+	url := fmt.Sprintf("https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent?key=%s", apiKey)
 	req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(body))
 	if err != nil {
 		return "", "", err
