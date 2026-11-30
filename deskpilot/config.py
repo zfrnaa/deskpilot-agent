@@ -323,7 +323,7 @@ class Settings(BaseSettings):
     )
 
     temp_cleaner: TempCleanerConfig = Field(default_factory=TempCleanerConfig)
-    floorp: FloorpConfig = Field(default_factory=FloorpConfig)
+    bookmarks: FloorpConfig = Field(default_factory=FloorpConfig)
     calendar: CalendarConfig = Field(default_factory=CalendarConfig)
     notion: NotionConfig = Field(default_factory=NotionConfig)
     screenshots: ScreenshotsConfig = Field(default_factory=ScreenshotsConfig)

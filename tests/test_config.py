@@ -91,7 +91,7 @@ def test_settings_load_from_yaml(tmp_path: Path):
 temp_cleaner:
   enabled: false
   max_age_hours: 48
-floorp:
+bookmarks:
   enabled: false
 screenshots:
   delete_synced_local: false
@@ -113,7 +113,7 @@ notion:
     settings = load_settings(config_path=yaml_file)
     assert settings.temp_cleaner.enabled is False
     assert settings.temp_cleaner.max_age_hours == 48
-    assert settings.floorp.enabled is False
+    assert settings.bookmarks.enabled is False
     assert settings.screenshots.delete_synced_local is False
     assert settings.winget.timeout_secs == 30
     assert settings.ollama.model == "llava"

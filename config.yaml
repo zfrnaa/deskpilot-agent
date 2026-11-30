@@ -16,8 +16,8 @@ temp_cleaner:
   monthly_privacy_sweep: true
   monthly_registry_clean: true
 
-# Floorp browser bookmark auditor (on-demand via menu option [3])
-floorp:
+# Browser bookmark auditor & cleaner (on-demand via menu option [3])
+bookmarks:
   enabled: true
   profile_path: null
 

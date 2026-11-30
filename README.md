@@ -4,13 +4,13 @@
 
 On logon, DeskPilot cleans `%TEMP%` files, purges standby RAM, checks `winget` for updates, and optionally reads today's calendar agenda aloud. Local cleanup, RAM optimization, power-plan switching, and the terminal UI require no API keys; Notion, Google Calendar, and Gemini integrations are optional.
 
-On demand, run workflows to sort screenshots into Notion, categorize downloads before moving files, and audit Floorp bookmarks.
+On demand, run workflows to sort screenshots into Notion, categorize downloads before moving files, and audit or clean browser bookmarks.
 
 ---
 
 ## Preview
 
-DeskPilot opens a terminal dashboard (System Hygiene, Package Updates, Today's Agenda, and Floorp Bookmarks) and sends Windows toast notifications on logon:
+DeskPilot opens a terminal dashboard (System Hygiene, Package Updates, Today's Agenda, and Browser Bookmarks) and sends Windows toast notifications on logon:
 
 <p align="center">
   <img src="assets/DeskPilotDashboard.png" alt="DeskPilot Bento Dashboard" width="49%" />
@@ -44,7 +44,7 @@ DeskPilot uses a dual-runtime design sharing one SQLite state store:
 | **Spoken Briefing** | Python | Reads today's summary aloud using local Kokoro-ONNX TTS. |
 | **Screenshot Sorter** | Python | Categorizes screenshots with Gemini Vision and uploads them to Notion (Work Notes, Due Diligence, Brainstorm); deletes local files only after upload succeeds. |
 | **Downloads Hygiene** | Go / Python | Sorts downloads into category subfolders, flags stale installers (>30d), and waits for confirmation before moving files. |
-| **Floorp Bookmarks Audit** | Go | Scans for duplicates and strips tracker parameters from Floorp (Firefox-based) bookmarks in read-only mode. |
+| **Browser Bookmarks Audit & Cleaner** | Go | Auto-detects installed browsers (Chrome, Edge, Brave, Vivaldi, Floorp, Firefox, Luma), audits bookmarks for duplicates, and cleans duplicate URLs and messy whitespace in titles (with `.bak` backups). |
 | **Read-Later Digest** | Python | Pulls unread articles from your Notion reading list, sorted by priority. |
 | **SystemCare Deep Clean** | Go | Clears developer caches (`npm`, `uv`, `pip`), browser/OS history traces, and broken startup or MuiCache registry entries. |
 
@@ -110,7 +110,7 @@ Run DeskPilot automatically at logon using the bundled PowerShell scripts:
 
 - **Pre-Execution Confirmation:** File moves and deletions pause at confirmation checkpoints until you approve them.
 - **Upload-Verified Deletion:** Local screenshots are deleted only after the Notion API returns success.
-- **Read-Only Browser Access:** Opens the Floorp SQLite database in read-only immutable mode to avoid file locks while the browser is running.
+- **Safe Browser Access:** Audits SQLite-based browsers (Floorp, Firefox, Luma) in read-only immutable mode to avoid file locks while running, and writes `.bak` backups before modifying any browser bookmarks file or database.
 - **Scoped Registry Cleanup:** SystemCare removes only broken MuiCache entries and invalid startup items; it leaves CLSIDs and protected keys untouched.
 
 ---
