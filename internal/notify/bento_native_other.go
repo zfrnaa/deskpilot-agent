@@ -2,4 +2,5 @@
 
 package notify
 
-func showNativeBento(title, body, actionCommand string) error { return nil }
+func showNativeBento(title, body, actionCommand string) error         { return nil }
+func showNativeBentoBlocking(title, body, actionCommand string) error { return nil }

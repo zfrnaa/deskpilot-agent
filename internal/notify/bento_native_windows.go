@@ -112,6 +112,12 @@ type bentoInstance struct {
 
 func showNativeBento(title, body, actionCommand string) error {
 	go func() {
+		_ = showNativeBentoBlocking(title, body, actionCommand)
+	}()
+	return nil
+}
+
+func showNativeBentoBlocking(title, body, actionCommand string) error {
 		runtime.LockOSThread()
 		defer runtime.UnlockOSThread()
 
@@ -191,7 +197,7 @@ func showNativeBento(title, body, actionCommand string) error {
 			0, 0, hInst, 0,
 		)
 		if hwnd == 0 {
-			return
+			return nil
 		}
 
 		rgn, _, _ := procCreateRoundRectRgn.Call(0, 0, bentoW+1, bentoH+1, 24, 24)
@@ -212,7 +218,6 @@ func showNativeBento(title, body, actionCommand string) error {
 			procTranslateMessage.Call(uintptr(unsafe.Pointer(&m)))
 			procDispatchMessageW.Call(uintptr(unsafe.Pointer(&m)))
 		}
-	}()
 	return nil
 }
 

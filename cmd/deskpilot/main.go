@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	"deskpilot/internal/config"
 	"deskpilot/internal/telemetry"
 	"deskpilot/internal/tui"
+	"deskpilot/internal/voice"
 )
 
 func main() {
@@ -21,6 +23,14 @@ func main() {
 	dryRun := flag.Bool("dry-run", false, "Scan without deleting/moving files")
 	headless := flag.Bool("headless", false, "Run boot tasks and print summary without starting TUI")
 	flag.Parse()
+
+	// Ensure relative paths (config.yaml, .env, credentials.json, token.json) resolve
+	// even when launched from a protocol handler (deskpilot://open) in System32.
+	if _, err := os.Stat("config.yaml"); err != nil {
+		if exe, err := os.Executable(); err == nil {
+			_ = os.Chdir(filepath.Dir(exe))
+		}
+	}
 
 	// Load .env (NOTION_TOKEN, GEMINI_API_KEY, LANGSMITH_API_KEY, etc.) before telemetry & config.
 	config.LoadDotEnv()
@@ -57,9 +67,10 @@ func runHeadless(cfg *config.Config, loadedPath string, dryRun, langsmithActive 
 		tempRes   boot.TempCleanResult
 		wingetRes boot.WingetResult
 		newsRes   boot.NewsResult
+		calRes    boot.CalendarResult
 	)
 
-	wg.Add(3)
+	wg.Add(4)
 	go func() {
 		defer wg.Done()
 		tempRes = boot.RunTempCleaner(cfg.TempCleaner, dryRun)
@@ -72,6 +83,10 @@ func runHeadless(cfg *config.Config, loadedPath string, dryRun, langsmithActive 
 		defer wg.Done()
 		newsRes = boot.RunNewsDigest(cfg.News)
 	}()
+	go func() {
+		defer wg.Done()
+		calRes = boot.RunCalendarAgenda(cfg.Calendar)
+	}()
 	wg.Wait()
 
 	fmt.Printf("[TEMP]   %d files (%s) in %dms\n", tempRes.FilesRemoved, boot.FormatBytes(tempRes.BytesFreed), tempRes.Duration.Milliseconds())
@@ -83,10 +98,32 @@ func runHeadless(cfg *config.Config, loadedPath string, dryRun, langsmithActive 
 	fmt.Printf("[NEWS]   %d headlines fetched in %dms\n", len(newsRes.Items), newsRes.Duration.Milliseconds())
 
 	if !dryRun {
-		toastBody := fmt.Sprintf("Temp: %d files (%s) | Winget: %d updates | News: %d headlines",
-			tempRes.FilesRemoved, boot.FormatBytes(tempRes.BytesFreed), len(wingetRes.Updates), len(newsRes.Items))
-		if err := boot.SendBootToast("DeskPilot", toastBody); err != nil {
+		calLine := "Calendar: No events today"
+		if len(calRes.Events) > 0 {
+			calLine = fmt.Sprintf("Next: %s", calRes.Events[0].Summary)
+		}
+		toastBody := fmt.Sprintf("Temp: %d files (%s)\nWinget: %d updates\n%s",
+			tempRes.FilesRemoved, boot.FormatBytes(tempRes.BytesFreed), len(wingetRes.Updates), calLine)
+		if err := boot.SendBootToast("DeskPilot Daily Briefing", toastBody); err != nil {
 			fmt.Fprintf(os.Stderr, "[TOAST] error: %v\n", err)
+		}
+		if cfg.Voice.Enabled {
+			summary := fmt.Sprintf("DeskPilot daily briefing. Temp cleanup removed %d files. %d winget updates available.",
+				tempRes.FilesRemoved, len(wingetRes.Updates))
+			if len(calRes.Events) > 0 {
+				summary += fmt.Sprintf(" %d calendar events today, starting with %s.", len(calRes.Events), calRes.Events[0].Summary)
+			} else if cfg.Calendar.Enabled {
+				summary += " No calendar events today."
+			}
+			if len(newsRes.Items) > 0 {
+				summary += " News briefing:"
+				for _, item := range newsRes.Items {
+					summary += fmt.Sprintf(" %s: %s.", item.Topic, item.Title)
+				}
+			}
+			if _, err := voice.Speak(cfg.Voice, summary); err != nil {
+				fmt.Fprintf(os.Stderr, "[VOICE] error: %v\n", err)
+			}
 		}
 	}
 }

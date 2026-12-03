@@ -10,6 +10,11 @@ func ShowBentoNotification(title, body, actionCommand string) error {
 	return showNativeBento(title, body, actionCommand)
 }
 
+// ShowBentoNotificationBlocking displays the native Bento popup and waits until it is closed or times out.
+func ShowBentoNotificationBlocking(title, body, actionCommand string) error {
+	return showNativeBentoBlocking(title, body, actionCommand)
+}
+
 func buildBentoHTA(title, body, actionCommand string) string {
 	openButtonHTML := ""
 	if actionCommand != "" {

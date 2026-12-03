@@ -123,6 +123,8 @@ type Model struct {
 	showReadLaterModal  bool
 	readLaterSelected   int
 	showSystemCareModal bool
+	showNewsModal       bool
+	newsSelected        int
 
 	showPalette     bool
 	paletteQuery    string
@@ -249,7 +251,7 @@ func shouldRunCalendar() bool {
 	}
 	slot := now.Format("2006-01-02") + "-" + period
 	st := loadCadenceState()
-	if st.LastCalendarSlot == slot {
+	if st.LastCalendarSlot == slot && st.LastCalendarRes != nil && st.LastCalendarRes.Err == nil && st.LastCalendarRes.Notice == "" {
 		return false
 	}
 	st.LastCalendarSlot = slot
@@ -447,7 +449,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, nil
 		}
-		m.showBookmarkModal = false
+		m.showBookmarkModal = true
 		if len(m.bookmarksRes.BrowsersModified) == 0 {
 			m.agentStatus = "Bookmarks: already clean (0 changes)"
 		} else {
@@ -584,7 +586,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.showBookmarkModal = false
 				return m, nil
 			case "enter", "y", "Y":
-				if len(m.bookmarksRes.BrowsersModified) > 0 && !m.bookmarksBusy {
+				if m.bookmarksRes.DryRun && len(m.bookmarksRes.BrowsersModified) > 0 && !m.bookmarksBusy {
 					m.bookmarksBusy = true
 					m.agentStatus = "Cleaning bookmarks..."
 					return m, tea.Batch(tickCmd(), m.runBookmarksCmd(false))
@@ -641,6 +643,27 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 
+		if m.showNewsModal {
+			switch msg.String() {
+			case "esc", "q":
+				m.showNewsModal = false
+			case "up", "k":
+				if m.newsSelected > 0 {
+					m.newsSelected--
+				}
+			case "down", "j":
+				if m.newsSelected < len(m.newsRes.Items)-1 {
+					m.newsSelected++
+				}
+			case "enter", "o":
+				if len(m.newsRes.Items) > 0 && m.newsSelected < len(m.newsRes.Items) {
+					if link := m.newsRes.Items[m.newsSelected].Link; link != "" {
+						_ = exec.Command("cmd", "/c", "start", "", link).Start()
+					}
+				}
+			}
+			return m, nil
+		}
 		if m.showPkgModal {
 			switch msg.String() {
 			case "esc", "q":
@@ -766,6 +789,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, tea.Batch(tickCmd(), m.runReadLaterCmd())
 			}
 			return m, nil
+		case "n":
+			if len(m.newsRes.Items) > 0 {
+				m.showNewsModal = true
+			}
+			return m, nil
 		case "v":
 			m.voiceStatus = "Synthesizing today's briefing via Piper..."
 			return m, m.speakBriefingCmd()
@@ -870,10 +898,10 @@ func (m Model) View() string {
 		viewH = minHeight
 	}
 
-	totalW := viewW - 4
+	totalW := viewW
 	// Outer border adds 2 chars to each card; gap between columns is 2 chars.
 	leftW := int(float64(totalW)*0.55) - 2
-	rightW := totalW - leftW - 6
+	rightW := totalW - leftW - 2
 	if rightW < 34 {
 		rightW = 34
 	}
@@ -891,15 +919,21 @@ func (m Model) View() string {
 	if compactHeader {
 		spacerRows = 0
 	}
-	bentoTotalH := viewH - headerRows - spacerRows - 2
+	bentoTotalH := viewH - headerRows - spacerRows - 3
 	if bentoTotalH < 16 {
 		bentoTotalH = 16
 	}
 
 	// Right column: 4 panels + 3 gap rows (0 top/bottom borders).
 	rightPanelsAvail := bentoTotalH - 3
-	hygieneH := 3
-	calendarH := 2
+	hygieneH := 6
+	calendarH := 4
+	if n := len(m.calendarRes.Events); n > 1 {
+		if n > 3 {
+			n = 3
+		}
+		calendarH = 3 + n
+	}
 	agentH := 5
 	wingetH := rightPanelsAvail - hygieneH - calendarH - agentH
 	if wingetH < 3 {
@@ -908,7 +942,7 @@ func (m Model) View() string {
 	actualRightTotalH := hygieneH + calendarH + wingetH + agentH + 3
 
 	// Left column: 2 panels + 1 gap row; matches actualRightTotalH exactly so ZERO empty space!
-	pipelineH := 2
+	pipelineH := 4
 	newsH := actualRightTotalH - pipelineH - 1
 	if newsH < 6 {
 		newsH = 6
@@ -925,7 +959,7 @@ func (m Model) View() string {
 		BorderBackground(bgCanvas).
 		Background(bgCard).
 		Foreground(textCol).
-		Padding(0, 2)
+		Padding(1, 2)
 
 	titleStyle := lipgloss.NewStyle().Bold(true).Foreground(gold).Background(bgCard)
 	mutedCard := lipgloss.NewStyle().Foreground(muted).Background(bgCard)
@@ -987,6 +1021,7 @@ func (m Model) View() string {
 		metaBlock := lipgloss.NewStyle().
 			Background(bgCanvas).
 			Align(lipgloss.Right).
+			PaddingRight(2).
 			Width(metaW).
 			Height(5).
 			Render(strings.Join(metaLines, "\n"))
@@ -1289,6 +1324,7 @@ func (m Model) View() string {
 		hotkeyItem("4", "Winget", gold),
 		hotkeyItem("5", "Read Later", gold),
 		hotkeyItem("6", "SystemCare", gold),
+		hotkeyItem("N", "News", blue),
 		hotkeyItem("0/Q", "Exit", lipgloss.Color("#F85149")),
 	}, cardSp) + hkDiv + rightHints
 
@@ -1307,6 +1343,7 @@ func (m Model) View() string {
 		spacer := lipgloss.NewStyle().Background(bgCanvas).Width(totalW).Render("")
 		content = lipgloss.JoinVertical(lipgloss.Left, header, bento, spacer, dock)
 	}
+	content = lipgloss.Place(m.width, m.height, lipgloss.Left, lipgloss.Top, content, lipgloss.WithWhitespaceBackground(bgCanvas))
 
 	if m.showPalette {
 		content = m.renderPaletteModal(m.width, m.height, bgCanvas, bgCard, borderCol, gold, orange, muted, textCol)
@@ -1345,6 +1382,9 @@ func (m Model) View() string {
 		)
 	}
 
+	if m.showNewsModal {
+		content = m.renderNewsModal(m.width, m.height, bgCanvas, bgCard, borderCol, gold, orange, blue, green, muted, textCol)
+	}
 	if m.showPkgModal {
 		content = m.renderPkgModal(m.width, m.height, bgCanvas, bgCard, borderCol, gold, orange, blue, green, muted, textCol)
 		return lipgloss.Place(
@@ -1394,12 +1434,25 @@ func getDiskUsageGB(root string) (freeGB, totalGB float64, usedPct int) {
 
 func (m Model) renderBookmarkModal(winW, winH int, bgCanvas, bgCard, borderCol, gold, orange, green, muted, textCol lipgloss.Color) string {
 	boxW := min(64, max(44, winW-8))
-	title := lipgloss.NewStyle().Foreground(gold).Bold(true).Background(bgCard).Render("Bookmarks Cleaning — Audit")
+	titleText := "Bookmarks Cleaning — Audit"
+	if !m.bookmarksRes.DryRun {
+		titleText = "Bookmarks Cleaning — Complete"
+	}
+	title := lipgloss.NewStyle().Foreground(gold).Bold(true).Background(bgCard).Render(titleText)
 
 	var body []string
 	body = append(body, title, "")
 	if len(m.bookmarksRes.BrowsersModified) == 0 {
 		body = append(body, lipgloss.NewStyle().Foreground(green).Background(bgCard).Render("✓ All detected Chromium bookmarks are already clean."))
+		body = append(body, "")
+		body = append(body, lipgloss.NewStyle().Foreground(muted).Background(bgCard).Render("[Enter / Esc] Close"))
+	} else if !m.bookmarksRes.DryRun {
+		body = append(body, lipgloss.NewStyle().Foreground(green).Background(bgCard).Render(
+			fmt.Sprintf("✓ Cleaned %d duplicate URLs and %d messy titles.", m.bookmarksRes.DuplicatesRemoved, m.bookmarksRes.TitlesCleaned),
+		))
+		body = append(body, lipgloss.NewStyle().Foreground(textCol).Background(bgCard).Render(
+			fmt.Sprintf("Browsers updated: %s (.bak backup saved)", strings.Join(m.bookmarksRes.BrowsersModified, ", ")),
+		))
 		body = append(body, "")
 		body = append(body, lipgloss.NewStyle().Foreground(muted).Background(bgCard).Render("[Enter / Esc] Close"))
 	} else {
@@ -1893,4 +1946,66 @@ func (m Model) renderSystemCareModal(w, h int, bgCanvas, bgCard, borderCol, gold
 		Padding(1, 2).
 		Render(strings.Join(lines, "\n"))
 	return box
+}
+
+func (m Model) renderNewsModal(winW, winH int, bgCanvas, bgCard, borderCol, gold, orange, blue, green, muted, textCol lipgloss.Color) string {
+	boxW := winW - 12
+	if boxW > 96 {
+		boxW = 96
+	}
+	if boxW < 52 {
+		boxW = 52
+	}
+	innerW := boxW - 6
+
+	titleSt := lipgloss.NewStyle().Bold(true).Foreground(gold).Background(bgCard)
+	mutedSt := lipgloss.NewStyle().Foreground(muted).Background(bgCard)
+	textSt := lipgloss.NewStyle().Foreground(textCol).Background(bgCard)
+	linkSt := lipgloss.NewStyle().Foreground(blue).Underline(true).Background(bgCard)
+	selSt := lipgloss.NewStyle().Bold(true).Foreground(bgCanvas).Background(gold)
+	tagSt := lipgloss.NewStyle().Bold(true).Foreground(bgCanvas).Background(green).Padding(0, 1)
+
+	lines := []string{
+		titleSt.Render("◆ TODAY'S NEWS BRIEFING"),
+		mutedSt.Render(strings.Repeat("─", innerW)),
+	}
+
+	for i, item := range m.newsRes.Items {
+		if i >= 8 {
+			break
+		}
+		prefix := "  "
+		rowSt := textSt
+		if i == m.newsSelected {
+			prefix = "▸ "
+			rowSt = selSt
+		}
+		label := fmt.Sprintf("%s[%s] %s", prefix, strings.ToUpper(item.Topic), truncate(item.Title, innerW-len(item.Topic)-6))
+		lines = append(lines, rowSt.Width(innerW).Render(label))
+	}
+
+	if len(m.newsRes.Items) > 0 && m.newsSelected < len(m.newsRes.Items) {
+		sel := m.newsRes.Items[m.newsSelected]
+		lines = append(lines, mutedSt.Render(strings.Repeat("─", innerW)))
+		lines = append(lines, tagSt.Render(strings.ToUpper(sel.Topic)))
+		lines = append(lines, titleSt.Width(innerW).Render(sel.Title))
+		if sel.Link != "" {
+			lines = append(lines, linkSt.Width(innerW).Render(sel.Link))
+		}
+	}
+
+	lines = append(lines, "")
+	lines = append(lines, mutedSt.Render("Enter / o: Open in browser  •  ↑/↓: Navigate  •  Esc: Close"))
+
+	modal := lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(gold).
+		BorderBackground(bgCanvas).
+		Background(bgCard).
+		Padding(1, 2).
+		Width(boxW).
+		Render(strings.Join(lines, "\n"))
+
+	return lipgloss.Place(winW, winH, lipgloss.Center, lipgloss.Center, modal,
+		lipgloss.WithWhitespaceBackground(bgCanvas))
 }

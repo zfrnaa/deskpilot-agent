@@ -12,7 +12,7 @@ import (
 	"time"
 
 	"deskpilot/daemon/internal/db"
-	"deskpilot/daemon/internal/notify"
+	"deskpilot/internal/notify"
 	"deskpilot/daemon/internal/power"
 	"deskpilot/daemon/internal/runner"
 	"deskpilot/daemon/internal/tray"

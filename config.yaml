@@ -68,6 +68,12 @@ ollama:
 # Today news digest (curated topics: Tech, Malaysia, K-Pop/Music, Concerts, Art)
 news:
   enabled: true
+  topics:
+    - Malaysia
+    - Technology
+    - Kpop concert Malaysia
+    - Concert tickets Malaysia
+    - Travel
 
 # Voice prompt notifications (Kokoro-ONNX neural TTS)
 voice:
