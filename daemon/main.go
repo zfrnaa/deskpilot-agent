@@ -12,7 +12,7 @@ import (
 	"time"
 
 	"deskpilot/daemon/internal/db"
-	"deskpilot/internal/notify"
+	"deskpilot/daemon/internal/notify"
 	"deskpilot/daemon/internal/power"
 	"deskpilot/daemon/internal/runner"
 	"deskpilot/daemon/internal/tray"
@@ -255,17 +255,23 @@ func checkThresholds() {
 		}
 	}
 
-	// 3. Periodic memory optimization check
+	// 3. Periodic memory optimization check (skip while gaming)
 	if store != nil && cfg.Memory.Enabled && cfg.Memory.PeriodicCleanupEnabled {
-		trig, err := watcher.ShouldTriggerMemoryCleanup(
-			store,
-			cfg.Memory.PeriodicIntervalMinutes,
-			cfg.Memory.HighMemoryLoadThresholdPercent,
-		)
-		if err == nil && trig {
-			// Trigger silent working sets trimming (respecting active games) & record timestamp in SQLite
-			_ = runner.RunDeskPilotSilent(projectRoot, "--clear-ram", "--periodic")
-			_ = store.RecordTimestamp(db.MemoryCleanupLastTriggerKey)
+		if activeGame := power.DetectActiveGame(cfg.Memory.GameProcesses); activeGame != "" {
+			log.Printf("[memory] skipping periodic cleanup while game active: %s", activeGame)
+		} else {
+			trig, err := watcher.ShouldTriggerMemoryCleanup(
+				store,
+				cfg.Memory.PeriodicIntervalMinutes,
+				cfg.Memory.HighMemoryLoadThresholdPercent,
+			)
+			if err == nil && trig {
+				if err := watcher.PurgeStandbyList(true); err != nil {
+					log.Printf("[memory] periodic standby purge error: %v", err)
+				} else {
+					_ = store.RecordTimestamp(db.MemoryCleanupLastTriggerKey)
+				}
+			}
 		}
 	}
 

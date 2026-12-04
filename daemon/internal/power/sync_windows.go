@@ -218,6 +218,11 @@ func getSteamLibraryPaths() []string {
 	return paths
 }
 
+// DetectActiveGame returns the name of any active game (known process, fullscreen foreground window, or Steam library executable), or "".
+func DetectActiveGame(knownGames []string) string {
+	return detectActiveGame(knownGames)
+}
+
 func detectActiveGame(knownGames []string) string {
 	procs := snapshotProcesses()
 	running := make(map[string]bool, len(procs))
