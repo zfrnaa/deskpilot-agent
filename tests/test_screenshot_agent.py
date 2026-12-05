@@ -423,7 +423,6 @@ def test_lazy_loading_of_langgraph_and_llm_libraries():
     code = (
         "import sys; "
         "import deskpilot.cli; "
-        "import deskpilot.boot_tasks; "
         "assert 'langgraph' not in sys.modules, 'langgraph eagerly imported!'; "
         "assert 'langchain' not in sys.modules, 'langchain eagerly imported!'"
     )

@@ -40,9 +40,11 @@ packages = ["deskpilot"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
 filterwarnings = [
     "ignore:.*_UnionGenericAlias.*:DeprecationWarning",
+    "ignore:'asyncio\\.iscoroutinefunction' is deprecated:DeprecationWarning:langsmith\\._internal\\._beta_decorator",
 ]
 
 

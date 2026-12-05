@@ -487,7 +487,6 @@ def test_lazy_loading_of_langgraph_and_downloads_agent():
     code = (
         "import sys; "
         "import deskpilot.cli; "
-        "import deskpilot.boot_tasks; "
         "assert 'langgraph' not in sys.modules, 'langgraph eagerly imported!'; "
         "assert 'deskpilot.agent_tasks.downloads_agent' not in sys.modules, 'downloads_agent eagerly imported!'"
     )

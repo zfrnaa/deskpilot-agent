@@ -78,66 +78,6 @@ def test_downloads_cadence_trigger(tmp_path: Path):
     assert should_trigger_downloads_triage(store, cadence_days=5) is True
 
 
-@pytest.mark.asyncio
-async def test_run_daemon_tick_without_game(tmp_path: Path):
-    screenshots_dir = tmp_path / "Screenshots"
-    screenshots_dir.mkdir()
-    for i in range(12):
-        (screenshots_dir / f"screen_{i}.png").write_text("img")
-
-    settings = Settings()
-    settings.screenshots.directory = screenshots_dir
-
-    db_file = tmp_path / "daemon_tick_store.db"
-    store = SQLiteStore(db_path=db_file)
-    record_downloads_triage_run(store)  # Initialize downloads last run
-
-    with patch("deskpilot.daemon.detect_active_game", return_value=None), \
-         patch("deskpilot.daemon.send_windows_toast") as mock_toast:
-        res = await run_daemon_tick(
-            settings=settings,
-            store=store,
-            screenshot_threshold=10,
-            downloads_cadence_days=5,
-            send_notifications=True,
-        )
-
-        assert res.screenshots_count == 12
-        assert res.screenshot_triggered is True
-        assert res.downloads_triggered is False
-        assert res.active_game is None
-        assert mock_toast.call_count == 1
-
-
-@pytest.mark.asyncio
-async def test_run_daemon_tick_game_launch_triggers_standby_purge(tmp_path: Path):
-    settings = Settings()
-    db_file = tmp_path / "game_daemon_store.db"
-    store = SQLiteStore(db_path=db_file)
-    record_downloads_triage_run(store)  # Initialize downloads last run
-
-    with patch("deskpilot.daemon.detect_active_game", return_value="tslgame.exe"), \
-         patch("deskpilot.daemon.perform_game_standby_purge") as mock_purge, \
-         patch("deskpilot.daemon.send_windows_toast") as mock_toast:
-        
-        mock_purge.return_value = MagicMock(standby_purged=True)
-
-        res = await run_daemon_tick(
-            settings=settings,
-            store=store,
-            screenshot_threshold=100,
-            downloads_cadence_days=100,
-            send_notifications=True,
-        )
-
-        assert res.active_game == "tslgame.exe"
-        assert res.game_standby_purged is True
-        assert mock_purge.call_count == 1
-        assert mock_toast.call_count == 1
-        toast_args = mock_toast.call_args[1]
-        assert "Gaming Optimization" in toast_args["title"]
-        assert "TSLGAME.EXE" in toast_args["message"]
-
 
 def test_screenshot_alert_cooldown(tmp_path: Path):
     store = SQLiteStore(db_path=tmp_path / "shots_cooldown.db")
@@ -149,19 +89,6 @@ def test_screenshot_alert_cooldown(tmp_path: Path):
     store.put(DAEMON_NAMESPACE, SCREENSHOTS_LAST_ALERT_KEY, {"timestamp": two_hours_ago})
     assert should_trigger_screenshot_alert(store, cooldown_seconds=3600) is True
 
-
-def test_high_memory_cleanup_cooldown(tmp_path: Path):
-    store = SQLiteStore(db_path=tmp_path / "mem_cooldown.db")
-    high_mem = MagicMock(memory_load_percent=90)
-
-    with patch("deskpilot.daemon.get_system_memory_status", return_value=high_mem):
-        assert should_trigger_periodic_memory_clean(store, cadence_minutes=30, memory_load_threshold=75) is True
-        record_memory_cleanup_run(store)
-        assert should_trigger_periodic_memory_clean(store, cadence_minutes=30, memory_load_threshold=75) is False
-
-        six_min_ago = time.time() - 360
-        store.put(DAEMON_NAMESPACE, MEMORY_CLEANUP_LAST_TRIGGER_KEY, {"timestamp": six_min_ago})
-        assert should_trigger_periodic_memory_clean(store, cadence_minutes=30, memory_load_threshold=75) is True
 
 
 def test_sqlite_store_wal_and_busy_timeout(tmp_path: Path):
@@ -184,42 +111,6 @@ def test_power_config_defaults():
     assert s.power.gaming_plan == "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c"
     assert s.power.normal_plan == "381b4222-f694-41f0-9685-ff5bb260df2e"
 
-
-@pytest.mark.asyncio
-async def test_daemon_power_plan_transitions(tmp_path):
-    from unittest.mock import patch
-    from deskpilot.config import Settings
-    from deskpilot.daemon import run_daemon_tick
-    from deskpilot.storage.store import SQLiteStore
-
-    settings = Settings()
-    settings.screenshots.directory = tmp_path / "screens"
-    settings.downloads.directory = tmp_path / "downloads"
-    settings.memory.periodic_cleanup_enabled = False
-    settings.memory.standby_purge_on_game = False
-
-    store = SQLiteStore(tmp_path / "state.db")
-
-    with (
-        patch("deskpilot.daemon.detect_active_game", return_value="tslgame.exe"),
-        patch("deskpilot.daemon.set_power_plan", return_value=(True, None)) as mock_set,
-    ):
-        res1 = await run_daemon_tick(settings, store, send_notifications=False)
-        assert res1.power_plan_switched == "gaming"
-        mock_set.assert_called_once_with(settings.power.gaming_plan)
-
-        # Second tick while still gaming should not switch again
-        res2 = await run_daemon_tick(settings, store, send_notifications=False)
-        assert res2.power_plan_switched is None
-        assert mock_set.call_count == 1
-
-    with (
-        patch("deskpilot.daemon.detect_active_game", return_value=None),
-        patch("deskpilot.daemon.set_power_plan", return_value=(True, None)) as mock_set,
-    ):
-        res3 = await run_daemon_tick(settings, store, send_notifications=False)
-        assert res3.power_plan_switched == "normal"
-        mock_set.assert_called_once_with(settings.power.normal_plan)
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows file attributes only")

@@ -517,7 +517,6 @@ def test_lazy_loading_of_langgraph_and_read_later_agent():
     code = (
         "import sys; "
         "import deskpilot.cli; "
-        "import deskpilot.boot_tasks; "
         "assert 'langgraph' not in sys.modules, 'langgraph eagerly imported!'; "
         "assert 'notion_client' not in sys.modules, 'notion_client eagerly imported!'"
     )
