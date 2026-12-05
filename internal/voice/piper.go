@@ -180,6 +180,9 @@ func unzip(src, dest string) error {
 		if err != nil {
 			return err
 		}
+		if !strings.HasPrefix(absTarget, absDest+string(os.PathSeparator)) && absTarget != absDest {
+			continue
+		}
 		rel, err := filepath.Rel(absDest, absTarget)
 		if err != nil {
 			return err
