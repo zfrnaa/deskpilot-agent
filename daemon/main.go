@@ -172,7 +172,12 @@ func main() {
 	callbacks := tray.TrayCallbacks{
 		OnOpenDashboard: func() {
 			tuiExe := filepath.Join(projectRoot, "deskpilot-tui.exe")
-			cmd := exec.Command("cmd", "/c", "start", "", tuiExe)
+			var cmd *exec.Cmd
+			if wtPath := runner.LocateWindowsTerminal(); wtPath != "" {
+				cmd = exec.Command(wtPath, "-w", "0", "nt", "-d", projectRoot, tuiExe)
+			} else {
+				cmd = exec.Command("cmd", "/c", "start", "", tuiExe)
+			}
 			cmd.Dir = projectRoot
 			_ = cmd.Start()
 		},
