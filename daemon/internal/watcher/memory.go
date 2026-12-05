@@ -163,7 +163,7 @@ const HighMemoryCooldownSeconds = 300
 var getMemoryLoadPercentFunc = GetMemoryLoadPercent
 
 // ShouldTriggerMemoryCleanup checks if periodic memory cleanup is due (interval or high RAM load with cooldown).
-func ShouldTriggerMemoryCleanup(store *db.Store, intervalMinutes int, loadThresholdPercent int) (bool, error) {
+func ShouldTriggerMemoryCleanup(store TimestampStore, intervalMinutes int, loadThresholdPercent int) (bool, error) {
 	lastTs, err := store.GetLastTimestamp(db.MemoryCleanupLastTriggerKey)
 	if err != nil {
 		return false, err

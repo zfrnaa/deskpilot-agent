@@ -19,11 +19,48 @@ import (
 	"deskpilot/daemon/internal/watcher"
 )
 
-var (
+type Daemon struct {
 	projectRoot string
 	cfg         *Config
 	store       *db.Store
-)
+
+	countScreenshots      func(dir string) ([]string, error)
+	shouldTriggerShot     func(s watcher.TimestampStore, cooldownSeconds int) (bool, error)
+	shouldTriggerDLs      func(s watcher.TimestampStore, cadenceDays int) (bool, error)
+	countDownloads        func(dir string, minAge time.Duration) (int, error)
+	autoSortDownloads     func(dir string, minAge time.Duration) (int, error)
+	detectActiveGame      func(gameProcesses []string) string
+	shouldTriggerMemClean func(s watcher.TimestampStore, intervalMin int, highLoadPct int) (bool, error)
+	purgeStandbyList      func(includeWorkingSets bool) error
+	recordTimestamp       func(key string) error
+	notify                func(title, body, actionCommand string)
+	syncPower             func(cfg power.Config, s *db.Store, opts power.SyncOptions) power.SyncResult
+}
+
+func NewDaemon(projectRoot string, cfg *Config, store *db.Store) *Daemon {
+	d := &Daemon{
+		projectRoot:           projectRoot,
+		cfg:                   cfg,
+		store:                 store,
+		countScreenshots:      watcher.CountEligibleScreenshots,
+		shouldTriggerShot:     watcher.ShouldTriggerScreenshotAlert,
+		shouldTriggerDLs:      watcher.ShouldTriggerDownloads,
+		countDownloads:        watcher.CountEligibleDownloads,
+		autoSortDownloads:     watcher.AutoSortDownloads,
+		detectActiveGame:      power.DetectActiveGame,
+		shouldTriggerMemClean: watcher.ShouldTriggerMemoryCleanup,
+		purgeStandbyList:      watcher.PurgeStandbyList,
+		syncPower:             power.Sync,
+	}
+	d.recordTimestamp = func(key string) error {
+		if d.store == nil {
+			return nil
+		}
+		return d.store.RecordTimestamp(key)
+	}
+	d.notify = d.dispatchAlert
+	return d
+}
 
 func findProjectRoot() string {
 	cwd, err := os.Getwd()
@@ -78,25 +115,27 @@ func main() {
 		return
 	}
 
-	projectRoot = findProjectRoot()
+	projectRoot := findProjectRoot()
 
 	loadedCfg, err := LoadConfig(projectRoot)
 	if err != nil {
 		log.Printf("Warning: failed to load config.yaml: %v", err)
 		loadedCfg = DefaultConfig(projectRoot)
 	}
-	cfg = loadedCfg
 
-	s, err := db.OpenStore(cfg.Storage.DbPath)
+	var store *db.Store
+	s, err := db.OpenStore(loadedCfg.Storage.DbPath)
 	if err != nil {
-		log.Printf("Warning: could not open storage store at %s: %v", cfg.Storage.DbPath, err)
+		log.Printf("Warning: could not open storage store at %s: %v", loadedCfg.Storage.DbPath, err)
 	} else {
 		store = s
 		defer store.Close()
 	}
 
+	d := NewDaemon(projectRoot, loadedCfg, store)
+
 	if *syncPowerFlag {
-		res := power.Sync(toPowerConfig(cfg), store, power.SyncOptions{DryRun: *dryRunFlag})
+		res := d.syncPower(toPowerConfig(d.cfg), d.store, power.SyncOptions{DryRun: *dryRunFlag})
 		if *jsonFlag {
 			enc := json.NewEncoder(os.Stdout)
 			enc.SetIndent("", "  ")
@@ -110,8 +149,8 @@ func main() {
 
 	// Start instant AC/DC power-change listener
 	startPowerEventListener(context.Background(), func() {
-		if cfg.Power.Enabled {
-			power.Sync(toPowerConfig(cfg), store, power.SyncOptions{})
+		if d.cfg.Power.Enabled {
+			d.syncPower(toPowerConfig(d.cfg), d.store, power.SyncOptions{})
 		}
 	})
 
@@ -120,14 +159,14 @@ func main() {
 		ticker := time.NewTicker(10 * time.Second)
 		defer ticker.Stop()
 		for range ticker.C {
-			if cfg.Power.Enabled {
-				power.Sync(toPowerConfig(cfg), store, power.SyncOptions{})
+			if d.cfg.Power.Enabled {
+				d.syncPower(toPowerConfig(d.cfg), d.store, power.SyncOptions{})
 			}
 		}
 	}()
 
 	// Start background watcher loop in goroutine
-	go runWatcherLoop()
+	go d.runWatcherLoop()
 
 	// Launch native Win32 system tray
 	callbacks := tray.TrayCallbacks{
@@ -171,8 +210,8 @@ func main() {
 	}
 }
 
-func runWatcherLoop() {
-	interval := time.Duration(cfg.Daemon.PollIntervalSeconds) * time.Second
+func (d *Daemon) runWatcherLoop() {
+	interval := time.Duration(d.cfg.Daemon.PollIntervalSeconds) * time.Second
 	if interval < 5*time.Second {
 		interval = 60 * time.Second
 	}
@@ -180,15 +219,15 @@ func runWatcherLoop() {
 	defer ticker.Stop()
 
 	// Initial check on boot
-	checkThresholds()
+	d.checkThresholds()
 
 	for range ticker.C {
-		checkThresholds()
+		d.checkThresholds()
 	}
 }
 
-func dispatchAlert(title, body, actionCommand string) {
-	if cfg != nil && cfg.Daemon.NotificationStyle == "toast" {
+func (d *Daemon) dispatchAlert(title, body, actionCommand string) {
+	if d.cfg != nil && d.cfg.Daemon.NotificationStyle == "toast" {
 		if err := notify.SendWindowsToast(title, body, actionCommand); err != nil {
 			log.Printf("SendWindowsToast error: %v", err)
 		}
@@ -200,83 +239,81 @@ func dispatchAlert(title, body, actionCommand string) {
 	}
 }
 
-func checkThresholds() {
-	if cfg == nil {
+func (d *Daemon) checkThresholds() {
+	if d.cfg == nil {
 		return
 	}
 
 	// 1. Screenshot threshold check
-	if cfg.Screenshots.Directory != "" {
-		shots, err := watcher.CountEligibleScreenshots(cfg.Screenshots.Directory)
+	if d.cfg.Screenshots.Directory != "" {
+		shots, err := d.countScreenshots(d.cfg.Screenshots.Directory)
 		if err != nil {
-			log.Printf("watcher error on %s: %v", cfg.Screenshots.Directory, err)
-		} else if len(shots) >= cfg.Daemon.ScreenshotThreshold {
-			shouldAlert, errAlert := watcher.ShouldTriggerScreenshotAlert(store, watcher.DefaultScreenshotAlertCooldownSeconds)
+			log.Printf("watcher error on %s: %v", d.cfg.Screenshots.Directory, err)
+		} else if len(shots) >= d.cfg.Daemon.ScreenshotThreshold {
+			shouldAlert, errAlert := d.shouldTriggerShot(d.store, watcher.DefaultScreenshotAlertCooldownSeconds)
 			if errAlert == nil && shouldAlert {
 				title := "Screenshot Triage Alert"
 				body := fmt.Sprintf("%d screenshots accumulated in buffer. Ready to classify and archive to Notion.", len(shots))
-				dispatchAlert(title, body, "deskpilot://open")
-				if store != nil {
-					_ = store.RecordTimestamp(db.ScreenshotsLastAlertKey)
-				}
+				d.notify(title, body, "deskpilot://open")
+				_ = d.recordTimestamp(db.ScreenshotsLastAlertKey)
 			}
 		}
 	}
 
 	// 2. Downloads cadence check
-	if store != nil {
-		trig, err := watcher.ShouldTriggerDownloads(store, cfg.Daemon.DownloadsCadenceDays)
+	if d.store != nil {
+		trig, err := d.shouldTriggerDLs(d.store, d.cfg.Daemon.DownloadsCadenceDays)
 		if err == nil && trig {
-			eligibleCount, errCount := watcher.CountEligibleDownloads(cfg.Downloads.Directory, watcher.DownloadsMinFileAge)
+			eligibleCount, errCount := d.countDownloads(d.cfg.Downloads.Directory, watcher.DownloadsMinFileAge)
 			if errCount != nil {
-				log.Printf("downloads watcher error on %s: %v", cfg.Downloads.Directory, errCount)
+				log.Printf("downloads watcher error on %s: %v", d.cfg.Downloads.Directory, errCount)
 			} else if eligibleCount == 0 {
 				// Downloads folder is clean; auto-advance timestamp without nagging
-				_ = store.RecordTimestamp(db.DownloadsLastTriggerKey)
-			} else if cfg.Daemon.AutoSortOnCadence {
-				moved, sortErr := watcher.AutoSortDownloads(cfg.Downloads.Directory, watcher.DownloadsMinFileAge)
+				_ = d.recordTimestamp(db.DownloadsLastTriggerKey)
+			} else if d.cfg.Daemon.AutoSortOnCadence {
+				moved, sortErr := d.autoSortDownloads(d.cfg.Downloads.Directory, watcher.DownloadsMinFileAge)
 				if sortErr != nil {
-					log.Printf("downloads auto-sort error on %s: %v", cfg.Downloads.Directory, sortErr)
+					log.Printf("downloads auto-sort error on %s: %v", d.cfg.Downloads.Directory, sortErr)
 				} else if moved > 0 {
-					dispatchAlert(
+					d.notify(
 						"Downloads Auto-Sorted",
 						fmt.Sprintf("Sorted %d files into category folders.", moved),
 						"deskpilot://open",
 					)
 				}
-				_ = store.RecordTimestamp(db.DownloadsLastTriggerKey)
+				_ = d.recordTimestamp(db.DownloadsLastTriggerKey)
 			} else {
 				title := "Downloads Hygiene Alert"
-				body := fmt.Sprintf("%d-day downloads hygiene cadence reached (%d items found). Ready to organize files.", cfg.Daemon.DownloadsCadenceDays, eligibleCount)
-				dispatchAlert(title, body, "deskpilot://open")
+				body := fmt.Sprintf("%d-day downloads hygiene cadence reached (%d items found). Ready to organize files.", d.cfg.Daemon.DownloadsCadenceDays, eligibleCount)
+				d.notify(title, body, "deskpilot://open")
 				// Advance cadence timestamp so it won't repeatedly alert until the next period
-				_ = store.RecordTimestamp(db.DownloadsLastTriggerKey)
+				_ = d.recordTimestamp(db.DownloadsLastTriggerKey)
 			}
 		}
 	}
 
 	// 3. Periodic memory optimization check (skip while gaming)
-	if store != nil && cfg.Memory.Enabled && cfg.Memory.PeriodicCleanupEnabled {
-		if activeGame := power.DetectActiveGame(cfg.Memory.GameProcesses); activeGame != "" {
+	if d.store != nil && d.cfg.Memory.Enabled && d.cfg.Memory.PeriodicCleanupEnabled {
+		if activeGame := d.detectActiveGame(d.cfg.Memory.GameProcesses); activeGame != "" {
 			log.Printf("[memory] skipping periodic cleanup while game active: %s", activeGame)
 		} else {
-			trig, err := watcher.ShouldTriggerMemoryCleanup(
-				store,
-				cfg.Memory.PeriodicIntervalMinutes,
-				cfg.Memory.HighMemoryLoadThresholdPercent,
+			trig, err := d.shouldTriggerMemClean(
+				d.store,
+				d.cfg.Memory.PeriodicIntervalMinutes,
+				d.cfg.Memory.HighMemoryLoadThresholdPercent,
 			)
 			if err == nil && trig {
-				if err := watcher.PurgeStandbyList(true); err != nil {
+				if err := d.purgeStandbyList(true); err != nil {
 					log.Printf("[memory] periodic standby purge error: %v", err)
 				} else {
-					_ = store.RecordTimestamp(db.MemoryCleanupLastTriggerKey)
+					_ = d.recordTimestamp(db.MemoryCleanupLastTriggerKey)
 				}
 			}
 		}
 	}
 
 	// 4. Dynamic power plan sync
-	if cfg.Power.Enabled {
-		power.Sync(toPowerConfig(cfg), store, power.SyncOptions{})
+	if d.cfg.Power.Enabled {
+		d.syncPower(toPowerConfig(d.cfg), d.store, power.SyncOptions{})
 	}
 }

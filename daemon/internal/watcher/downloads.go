@@ -59,8 +59,13 @@ func CountEligibleDownloads(dirPath string, minAge time.Duration) (int, error) {
 	return count, nil
 }
 
+// TimestampStore provides timestamp lookup for watcher cadence checks.
+type TimestampStore interface {
+	GetLastTimestamp(key string) (float64, error)
+}
+
 // ShouldTriggerDownloads checks if the configured downloads cadence (in days) has elapsed since last triage.
-func ShouldTriggerDownloads(store *db.Store, cadenceDays int) (bool, error) {
+func ShouldTriggerDownloads(store TimestampStore, cadenceDays int) (bool, error) {
 	lastTs, err := store.GetLastTimestamp(db.DownloadsLastTriggerKey)
 	if err != nil {
 		return false, err

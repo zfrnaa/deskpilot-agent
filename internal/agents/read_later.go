@@ -33,9 +33,22 @@ type ReadLaterResult struct {
 	Err        error
 }
 
+// HTTPDoer executes HTTP requests and can be mocked in tests.
+type HTTPDoer interface {
+	Do(req *http.Request) (*http.Response, error)
+}
+
 // RunReadLaterDigest queries Notion's Read-Later database for unread items
 // and selects Today's Pick.
 func RunReadLaterDigest(ctx context.Context, cfg config.NotionConfig) ReadLaterResult {
+	return RunReadLaterDigestWithClient(ctx, cfg, nil)
+}
+
+// RunReadLaterDigestWithClient queries Notion's Read-Later database using the provided HTTPDoer.
+func RunReadLaterDigestWithClient(ctx context.Context, cfg config.NotionConfig, client HTTPDoer) ReadLaterResult {
+	if client == nil {
+		client = &http.Client{Timeout: 8 * time.Second}
+	}
 	start := time.Now()
 	tracer := otel.Tracer("deskpilot.agents")
 	ctx, span := tracer.Start(ctx, "read_later_digest")
@@ -76,7 +89,6 @@ func RunReadLaterDigest(ctx context.Context, cfg config.NotionConfig) ReadLaterR
 	req.Header.Set("Notion-Version", "2022-06-28")
 	req.Header.Set("Content-Type", "application/json")
 
-	client := &http.Client{Timeout: 8 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
 		res.Err = err

@@ -133,6 +133,13 @@ func RunScreenshotSorter(ctx context.Context, cfg config.ScreenshotsConfig, dryR
 }
 
 func classifyWithGemini(ctx context.Context, apiKey, filePath, mimeType string) (string, string, error) {
+	return classifyWithGeminiWithClient(ctx, apiKey, filePath, mimeType, nil)
+}
+
+func classifyWithGeminiWithClient(ctx context.Context, apiKey, filePath, mimeType string, client HTTPDoer) (string, string, error) {
+	if client == nil {
+		client = &http.Client{Timeout: 15 * time.Second}
+	}
 	imgBytes, err := os.ReadFile(filePath)
 	if err != nil {
 		return "", "", err
@@ -165,7 +172,6 @@ func classifyWithGemini(ctx context.Context, apiKey, filePath, mimeType string) 
 	}
 	req.Header.Set("Content-Type", "application/json")
 
-	client := &http.Client{Timeout: 15 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
 		return "", "", err

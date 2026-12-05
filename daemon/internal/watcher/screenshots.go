@@ -40,7 +40,7 @@ func CountEligibleScreenshots(dirPath string) ([]string, error) {
 }
 
 // ShouldTriggerScreenshotAlert checks if the screenshot alert cooldown has elapsed.
-func ShouldTriggerScreenshotAlert(store *db.Store, cooldownSeconds int) (bool, error) {
+func ShouldTriggerScreenshotAlert(store TimestampStore, cooldownSeconds int) (bool, error) {
 	if store == nil {
 		return true, nil
 	}
