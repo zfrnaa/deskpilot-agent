@@ -101,7 +101,9 @@ type VoiceConfig struct {
 	Enabled   bool    `yaml:"enabled"`
 	PiperPath string  `yaml:"piper_path"`
 	ModelPath string  `yaml:"model_path"`
+	Voice     string  `yaml:"voice"`
 	Speed     float64 `yaml:"speed"`
+	Lang      string  `yaml:"lang"`
 }
 
 func Default() *Config {

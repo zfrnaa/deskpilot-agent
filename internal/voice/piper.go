@@ -90,8 +90,10 @@ func Speak(cfg config.VoiceConfig, text string) (string, error) {
 		return "", fmt.Errorf("voice briefing is disabled in config.yaml")
 	}
 
-	if err := speakKokoro(text); err == nil {
+	if err := speakKokoro(cfg, text); err == nil {
 		return "Kokoro", nil
+	} else {
+		fmt.Fprintf(os.Stderr, "[VOICE] Kokoro TTS failed, falling back to Windows SAPI: %v\n", err)
 	}
 
 	if err := speakWindowsSAPI(text); err != nil {
@@ -100,7 +102,29 @@ func Speak(cfg config.VoiceConfig, text string) (string, error) {
 	return "Windows SAPI", nil
 }
 
-func speakKokoro(text string) error {
+func resolveProjectRoot() string {
+	candidates := []string{}
+	if wd, err := os.Getwd(); err == nil && wd != "" {
+		candidates = append(candidates, wd)
+	}
+	if exe, err := os.Executable(); err == nil && exe != "" {
+		candidates = append(candidates, filepath.Dir(exe))
+	}
+	for _, dir := range candidates {
+		if _, err := os.Stat(filepath.Join(dir, ".venv", "Scripts", "python.exe")); err == nil {
+			return dir
+		}
+		if _, err := os.Stat(filepath.Join(dir, "pyproject.toml")); err == nil {
+			return dir
+		}
+	}
+	if len(candidates) > 0 {
+		return candidates[0]
+	}
+	return ""
+}
+
+func speakKokoro(cfg config.VoiceConfig, text string) error {
 	modelPath := "kokoro-v1.0.onnx"
 	voicesPath := "voices-v1.0.bin"
 	if home, err := os.UserHomeDir(); err == nil {
@@ -117,15 +141,71 @@ func speakKokoro(text string) error {
 		}
 	}
 
-	py := fmt.Sprintf(`import sys, sounddevice as sd
+	voiceName := cfg.Voice
+	if voiceName == "" {
+		voiceName = "af_heart"
+	}
+	speed := cfg.Speed
+	if speed <= 0 {
+		speed = 1.0
+	}
+	lang := cfg.Lang
+	if lang == "" {
+		lang = "en-us"
+	}
+
+	py := fmt.Sprintf(`import io, os, sys, wave
+import numpy as np
 from kokoro_onnx import Kokoro
+
 k = Kokoro(%q, %q)
-samples, sr = k.create(sys.stdin.read(), voice="af_heart", speed=1.0, lang="en-us")
+samples, sr = k.create(sys.stdin.read(), voice=%q, speed=%v, lang=%q)
+if os.name == "nt":
+    try:
+        import winsound
+        arr = np.asarray(samples, dtype=np.float32)
+        pcm = (arr * 32767).clip(-32768, 32767).astype(np.int16)
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(sr)
+            wf.writeframes(pcm.tobytes())
+        winsound.PlaySound(buf.getvalue(), winsound.SND_MEMORY)
+        sys.exit(0)
+    except Exception:
+        pass
+
+import sounddevice as sd
 sd.play(samples, sr)
-sd.wait()`, modelPath, voicesPath)
-	cmd := exec.Command("uv", "run", "python", "-c", py)
+sd.wait()`, modelPath, voicesPath, voiceName, speed, lang)
+
+	projectRoot := resolveProjectRoot()
+	venvPython := filepath.Join(projectRoot, ".venv", "Scripts", "python.exe")
+	var cmd *exec.Cmd
+	if projectRoot != "" {
+		if _, err := os.Stat(venvPython); err == nil {
+			cmd = exec.Command(venvPython, "-c", py)
+		} else {
+			cmd = exec.Command("uv", "run", "--directory", projectRoot, "python", "-c", py)
+		}
+		cmd.Dir = projectRoot
+	} else {
+		cmd = exec.Command("uv", "run", "python", "-c", py)
+	}
+	cmd.Env = append(os.Environ(), "PYTHONUTF8=1", "PYTHONIOENCODING=utf-8")
 	cmd.Stdin = bytes.NewBufferString(text)
-	return cmd.Run()
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &out
+	if err := cmd.Run(); err != nil {
+		msg := strings.TrimSpace(out.String())
+		if msg != "" {
+			return fmt.Errorf("%w: %s", err, msg)
+		}
+		return err
+	}
+	return nil
 }
 
 func speakWindowsSAPI(text string) error {

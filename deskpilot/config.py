@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import tempfile
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
@@ -13,6 +14,10 @@ from pydantic_settings import (
     PydanticBaseSettingsSource,
     SettingsConfigDict,
     YamlConfigSettingsSource,
+)
+
+_custom_yaml_file_ctx: ContextVar[Path | None] = ContextVar(
+    "_custom_yaml_file_ctx", default=None
 )
 
 
@@ -364,7 +369,7 @@ class Settings(BaseSettings):
         dotenv_settings: PydanticBaseSettingsSource,
         file_secret_settings: PydanticBaseSettingsSource,
     ) -> tuple[PydanticBaseSettingsSource, ...]:
-        custom_yaml = getattr(settings_cls, "_custom_yaml_file", None)
+        custom_yaml = _custom_yaml_file_ctx.get()
         yaml_path = custom_yaml
         if yaml_path is None and Path("config.yaml").exists():
             yaml_path = Path("config.yaml")
@@ -388,59 +393,45 @@ class Settings(BaseSettings):
     @model_validator(mode="after")
     def populate_flat_env_vars(self) -> Settings:
         """Populate nested credentials from flat fields or environment variables if unset."""
-        if not self.notion.token:
-            if self.notion_token:
-                self.notion.token = self.notion_token
-            elif os.getenv("NOTION_TOKEN"):
-                self.notion.token = os.getenv("NOTION_TOKEN", "")
-        if not self.notion_token and self.notion.token:
-            self.notion_token = self.notion.token
-
-        if not self.notion.parent_page_id:
-            if self.notion_parent_page_id:
-                self.notion.parent_page_id = self.notion_parent_page_id
-            elif os.getenv("NOTION_PARENT_PAGE_ID"):
-                self.notion.parent_page_id = os.getenv("NOTION_PARENT_PAGE_ID", "")
-        if not self.notion_parent_page_id and self.notion.parent_page_id:
-            self.notion_parent_page_id = self.notion.parent_page_id
-
-        if not self.notion.read_later_database_id:
-            if self.notion_read_later_database_id:
-                self.notion.read_later_database_id = self.notion_read_later_database_id
-            elif os.getenv("NOTION_READ_LATER_DATABASE_ID"):
-                self.notion.read_later_database_id = os.getenv("NOTION_READ_LATER_DATABASE_ID", "")
-        if not self.notion_read_later_database_id and self.notion.read_later_database_id:
-            self.notion_read_later_database_id = self.notion.read_later_database_id
-
-        if not self.notion.screenshot_destinations.work_notes_database_id:
-            if self.notion_work_notes_database_id:
-                self.notion.screenshot_destinations.work_notes_database_id = self.notion_work_notes_database_id
-            elif os.getenv("NOTION_WORK_NOTES_DATABASE_ID"):
-                self.notion.screenshot_destinations.work_notes_database_id = os.getenv(
-                    "NOTION_WORK_NOTES_DATABASE_ID", ""
-                )
-        if not self.notion_work_notes_database_id and self.notion.screenshot_destinations.work_notes_database_id:
-            self.notion_work_notes_database_id = self.notion.screenshot_destinations.work_notes_database_id
-
-        if not self.notion.screenshot_destinations.due_diligence_page_id:
-            if self.notion_due_diligence_page_id:
-                self.notion.screenshot_destinations.due_diligence_page_id = self.notion_due_diligence_page_id
-            elif os.getenv("NOTION_DUE_DILIGENCE_PAGE_ID"):
-                self.notion.screenshot_destinations.due_diligence_page_id = os.getenv(
-                    "NOTION_DUE_DILIGENCE_PAGE_ID", ""
-                )
-        if not self.notion_due_diligence_page_id and self.notion.screenshot_destinations.due_diligence_page_id:
-            self.notion_due_diligence_page_id = self.notion.screenshot_destinations.due_diligence_page_id
-
-        if not self.notion.screenshot_destinations.brainstorm_page_id:
-            if self.notion_brainstorm_page_id:
-                self.notion.screenshot_destinations.brainstorm_page_id = self.notion_brainstorm_page_id
-            elif os.getenv("NOTION_BRAINSTORM_PAGE_ID"):
-                self.notion.screenshot_destinations.brainstorm_page_id = os.getenv(
-                    "NOTION_BRAINSTORM_PAGE_ID", ""
-                )
-        if not self.notion_brainstorm_page_id and self.notion.screenshot_destinations.brainstorm_page_id:
-            self.notion_brainstorm_page_id = self.notion.screenshot_destinations.brainstorm_page_id
+        notion_field_map: tuple[tuple[Any, str, str, str], ...] = (
+            (self.notion, "token", "notion_token", "NOTION_TOKEN"),
+            (self.notion, "parent_page_id", "notion_parent_page_id", "NOTION_PARENT_PAGE_ID"),
+            (
+                self.notion,
+                "read_later_database_id",
+                "notion_read_later_database_id",
+                "NOTION_READ_LATER_DATABASE_ID",
+            ),
+            (
+                self.notion.screenshot_destinations,
+                "work_notes_database_id",
+                "notion_work_notes_database_id",
+                "NOTION_WORK_NOTES_DATABASE_ID",
+            ),
+            (
+                self.notion.screenshot_destinations,
+                "due_diligence_page_id",
+                "notion_due_diligence_page_id",
+                "NOTION_DUE_DILIGENCE_PAGE_ID",
+            ),
+            (
+                self.notion.screenshot_destinations,
+                "brainstorm_page_id",
+                "notion_brainstorm_page_id",
+                "NOTION_BRAINSTORM_PAGE_ID",
+            ),
+        )
+        for target_obj, target_attr, flat_attr, env_var in notion_field_map:
+            nested_val = getattr(target_obj, target_attr)
+            flat_val = getattr(self, flat_attr)
+            if not nested_val:
+                if flat_val:
+                    setattr(target_obj, target_attr, flat_val)
+                elif env_val := os.getenv(env_var):
+                    setattr(target_obj, target_attr, env_val)
+                nested_val = getattr(target_obj, target_attr)
+            if not flat_val and nested_val:
+                setattr(self, flat_attr, nested_val)
 
         if not self.gemini_api_key and os.getenv("GEMINI_API_KEY"):
             self.gemini_api_key = os.getenv("GEMINI_API_KEY", "")
@@ -516,16 +507,16 @@ class Settings(BaseSettings):
             if not path_obj.is_file():
                 raise FileNotFoundError(f"Configuration file not found: {config_path}")
 
-        original_yaml = getattr(cls, "_custom_yaml_file", None)
+        token = _custom_yaml_file_ctx.set(
+            Path(config_path) if config_path is not None else None
+        )
         try:
-            if config_path is not None:
-                cls._custom_yaml_file = Path(config_path)
             kwargs: dict[str, Any] = {}
             if env_file is not None:
                 kwargs["_env_file"] = env_file
             return cls(**kwargs)
         finally:
-            cls._custom_yaml_file = original_yaml
+            _custom_yaml_file_ctx.reset(token)
 
 
 def load_settings(
