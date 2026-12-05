@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import logging
 import sys
-import uuid
 from pathlib import Path
 from typing import Any, Callable
 
@@ -35,7 +34,7 @@ from deskpilot.agent_tasks.screenshot_agent.vision import (
     triage_screenshots,
 )
 from deskpilot.config import ScreenshotDestinationsConfig, Settings
-from deskpilot.storage.store import get_store
+from deskpilot.utils.langgraph_runner import resolve_store, run_graph_with_hitl
 
 
 def scan_screenshots(state: ScreenshotAgentState) -> dict[str, Any]:
@@ -472,12 +471,7 @@ async def run_screenshot_triage(
     thread_id: str | None = None,
 ) -> ScreenshotAgentState:
     """High-level entrypoint to execute screenshot triage agent using configured settings."""
-    if store is None:
-        storage_path = getattr(settings, "get_resolved_storage_path", None)
-        if callable(storage_path):
-            store = get_store(storage_path())
-        else:
-            store = get_store()
+    store = resolve_store(settings, store)
 
     if llm is None:
         llm = get_default_vision_llm(
@@ -540,20 +534,17 @@ async def run_screenshot_triage(
 
     initial_state = create_initial_state(**state_kwargs)
 
-    run_config: dict[str, Any] = {
-        "run_name": "ScreenshotTriageAgent",
-        "tags": ["agent:screenshot_triage", f"model:{settings.gemini_model}"],
-        "metadata": {
+    return await run_graph_with_hitl(
+        graph,
+        initial_state,
+        run_name="ScreenshotTriageAgent",
+        tags=["agent:screenshot_triage", f"model:{settings.gemini_model}"],
+        metadata={
             "auto_approve": auto_approve,
             "max_images": settings.screenshots.max_images,
             "delete_synced_local": settings.screenshots.delete_synced_local,
         },
-    }
-    if checkpointer is not None or thread_id is not None:
-        run_config["configurable"] = {"thread_id": thread_id or str(uuid.uuid4())}
-
-    return await graph.ainvoke(
-        initial_state,
-        config=run_config,
+        thread_id=thread_id,
+        checkpointer=checkpointer,
     )
 

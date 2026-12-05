@@ -7,20 +7,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from deskpilot.agent_tasks.read_later_agent.state import ReadLaterItem
-
-
-def _is_safe_http_url(url: str | None) -> bool:
-    """Return True only if url is a valid HTTP or HTTPS URL with a network location."""
-    if not url or not isinstance(url, str):
-        return False
-    cleaned = url.strip()
-    if any(ch in cleaned for ch in ("\r", "\n", "\x00")):
-        return False
-    try:
-        parsed = urlparse(cleaned)
-        return parsed.scheme.lower() in {"http", "https"} and bool(parsed.netloc)
-    except Exception:
-        return False
+from deskpilot.utils.urls import is_safe_http_url as _is_safe_http_url
 
 
 def parse_notion_page(page: dict[str, Any]) -> ReadLaterItem:

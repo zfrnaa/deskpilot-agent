@@ -123,8 +123,9 @@ def record_screenshot_alert(store: SQLiteStore) -> None:
     )
 
 
+from deskpilot.utils.files import is_hidden_or_system, is_ignored_download
+
 DOWNLOADS_MIN_FILE_AGE_SECONDS = 10 * 60
-DOWNLOADS_PARTIAL_EXTENSIONS = {".crdownload", ".part", ".partial", ".download", ".opdownload", ".tmp"}
 
 
 def count_eligible_downloads(
@@ -141,14 +142,10 @@ def count_eligible_downloads(
     now = time.time()
     eligible: list[Path] = []
     for p in downloads_dir.iterdir():
-        if not p.is_file() or p.name.startswith((".", "~")) or p.name.lower() in ("desktop.ini", "thumbs.db"):
-            continue
-        if p.suffix.lower() in DOWNLOADS_PARTIAL_EXTENSIONS:
+        if not p.is_file() or is_ignored_download(p.name) or is_hidden_or_system(p):
             continue
         try:
             st = p.stat()
-            if getattr(st, "st_file_attributes", 0) & 0x6:  # Windows HIDDEN | SYSTEM
-                continue
             if now - st.st_mtime < min_age_seconds:
                 continue
         except OSError:

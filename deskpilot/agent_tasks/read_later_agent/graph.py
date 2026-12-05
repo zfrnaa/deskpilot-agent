@@ -19,6 +19,7 @@ from deskpilot.agent_tasks.read_later_agent.state import (
     create_initial_state,
 )
 from deskpilot.config import Settings
+from deskpilot.utils.langgraph_runner import run_graph_with_hitl
 
 DEFAULT_PRIORITY_KEYWORDS = {
     "priority",
@@ -269,12 +270,11 @@ async def run_read_later_flow(
         "interactive": interactive,
     }
 
-    return await graph.ainvoke(
+    return await run_graph_with_hitl(
+        graph,
         initial_state,
-        config={
-            "run_name": "ReadLaterAgent",
-            "tags": ["agent:read_later"],
-        },
+        run_name="ReadLaterAgent",
+        tags=["agent:read_later"],
     )
 
 

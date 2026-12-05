@@ -24,6 +24,7 @@ from deskpilot.agent_tasks.downloads_agent.state import (
     create_initial_state,
 )
 from deskpilot.config import Settings
+from deskpilot.utils.langgraph_runner import resume_graph_with_hitl, run_graph_with_hitl
 
 
 def scan_downloads(state: DownloadsAgentState) -> dict[str, Any]:
@@ -208,15 +209,14 @@ async def resume_downloads_hygiene(
 
     Optionally updates the state with modified approved_actions before continuing.
     """
-    config = {
-        "configurable": {"thread_id": thread_id},
-        "run_name": "DownloadsHygieneAgentResume",
-        "tags": ["agent:downloads_hygiene", "hitl:resume"],
-    }
-    if approved_actions is not None:
-        graph.update_state(config, {"approved_actions": approved_actions})
-
-    return await graph.ainvoke(None, config=config)
+    state_updates = {"approved_actions": approved_actions} if approved_actions is not None else None
+    return await resume_graph_with_hitl(
+        graph,
+        thread_id,
+        run_name="DownloadsHygieneAgentResume",
+        tags=["agent:downloads_hygiene", "hitl:resume"],
+        state_updates=state_updates,
+    )
 
 
 async def run_downloads_hygiene(
@@ -239,15 +239,14 @@ async def run_downloads_hygiene(
         auto_approve=auto_approve,
     )
 
-    return await graph.ainvoke(
+    return await run_graph_with_hitl(
+        graph,
         initial_state,
-        config={
-            "run_name": "DownloadsHygieneAgent",
-            "tags": ["agent:downloads_hygiene"],
-            "metadata": {
-                "auto_approve": auto_approve,
-                "stale_days": settings.downloads.stale_days,
-            },
+        run_name="DownloadsHygieneAgent",
+        tags=["agent:downloads_hygiene"],
+        metadata={
+            "auto_approve": auto_approve,
+            "stale_days": settings.downloads.stale_days,
         },
     )
 
