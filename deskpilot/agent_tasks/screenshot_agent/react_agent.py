@@ -444,6 +444,37 @@ def _is_rate_limit_error(exc: BaseException) -> bool:
     return any(k in msg for k in ("429", "resource_exhausted", "quota", "rate limit"))
 
 
+def _invoke_with_retry_and_fallback(
+    execute_fn: Callable[[Any], dict[str, Any]],
+    llm: Any,
+    fallback_llm: Any = None,
+) -> dict[str, Any] | None:
+    """Run ``execute_fn(llm)`` and fall back to ``fallback_llm`` on rate-limit errors.
+
+    Returns the result dict when ``result["synced"]`` is truthy, or ``None`` if
+    both attempts fail or do not sync.
+    """
+    try:
+        result = execute_fn(llm)
+        if result["synced"]:
+            return result
+    except Exception as exc:
+        if _is_rate_limit_error(exc) and fallback_llm is not None:
+            logger.warning(
+                "Primary LLM hit rate limit (429). Retrying with fallback reasoning LLM: %s",
+                exc,
+            )
+            try:
+                result = execute_fn(fallback_llm)
+                if result["synced"]:
+                    return result
+            except Exception as fb_exc:
+                logger.error("Fallback reasoning LLM also failed: %s", fb_exc)
+        else:
+            logger.warning("ReAct consolidation loop failed with error: %s", exc)
+    return None
+
+
 def run_react_consolidation_agent(
     item: ScreenshotItem,
     notion_client: Any,
@@ -606,21 +637,9 @@ def run_react_consolidation_agent(
         return {"action": None, "page_id": None, "synced": False, "error": "No action taken"}
 
     # Attempt execution with primary LLM, fall back on 429 quota error to fallback_llm
-    try:
-        result = _execute_react_loop(llm)
-        if result["synced"]:
-            return result
-    except Exception as exc:
-        if _is_rate_limit_error(exc) and fallback_llm is not None:
-            logger.warning("Primary LLM hit rate limit (429). Retrying with fallback reasoning LLM: %s", exc)
-            try:
-                result = _execute_react_loop(fallback_llm)
-                if result["synced"]:
-                    return result
-            except Exception as fb_exc:
-                logger.error("Fallback reasoning LLM also failed: %s", fb_exc)
-        else:
-            logger.warning("ReAct consolidation loop failed with error: %s", exc)
+    react_result = _invoke_with_retry_and_fallback(_execute_react_loop, llm, fallback_llm)
+    if react_result is not None:
+        return react_result
 
     # Fail open / graceful fallback: direct database page creation so screenshot sync is never dropped
     try:

@@ -584,6 +584,236 @@ def resolve_destination(
     return None, None
 
 
+def _get_or_introspect_schema(
+    notion_client: Any,
+    database_id: str,
+    schema_cache: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Return cached database schema or introspect and cache it."""
+    schema = schema_cache.get(database_id) if schema_cache is not None else None
+    if schema is None:
+        schema = introspect_database_schema(notion_client, database_id)
+        if schema_cache is not None:
+            schema_cache[database_id] = schema
+    return schema
+
+
+def _mark_item_synced(item: ScreenshotItem, file_upload_id: str | None) -> None:
+    """Mark item as synced and record image_synced when a valid upload ID was attached."""
+    item.is_synced = True
+    if file_upload_id and is_valid_uuid(file_upload_id):
+        item.image_synced = True
+
+
+def _create_database_page(
+    item: ScreenshotItem,
+    notion_client: Any,
+    db_id: str,
+    schema_cache: dict[str, Any] | None,
+    page_cache: dict[str, list[dict[str, str]]] | None,
+    file_upload_id: str | None,
+) -> bool:
+    """Create a new page in a Notion database and update caches."""
+    title_text = item.title.strip() if item.title else item.filename
+    schema = _get_or_introspect_schema(notion_client, db_id, schema_cache)
+    payload = build_database_page_payload(item, db_id, schema, file_upload_id=file_upload_id)
+    created_page = notion_client.pages.create(**payload)
+    if page_cache is not None and isinstance(created_page, dict):
+        created_id = created_page.get("id")
+        if created_id:
+            page_cache.setdefault(db_id, []).append({"id": created_id, "title": title_text})
+    _mark_item_synced(item, file_upload_id)
+    return True
+
+
+def _sync_via_react_agent(
+    item: ScreenshotItem,
+    notion_client: Any,
+    target_id: str,
+    schema_cache: dict[str, Any] | None,
+    file_upload_id: str | None,
+    reasoning_llm: Any,
+    fallback_reasoning_llm: Any,
+    raise_on_error: bool,
+) -> bool:
+    """Dispatch database sync to the ReAct consolidation agent."""
+    from deskpilot.agent_tasks.screenshot_agent.react_agent import run_react_consolidation_agent
+
+    schema = _get_or_introspect_schema(notion_client, target_id, schema_cache)
+    react_res = run_react_consolidation_agent(
+        item=item,
+        notion_client=notion_client,
+        database_id=target_id,
+        schema=schema,
+        llm=reasoning_llm,
+        fallback_llm=fallback_reasoning_llm,
+        file_upload_id=file_upload_id or "",
+    )
+    if react_res.get("synced"):
+        item.is_synced = True
+        return True
+    item.is_synced = False
+    if raise_on_error and react_res.get("error"):
+        raise RuntimeError(react_res.get("error"))
+    return False
+
+
+def _consolidate_to_existing_page(
+    item: ScreenshotItem,
+    notion_client: Any,
+    target_id: str,
+    page_cache: dict[str, list[dict[str, str]]] | None,
+    llm: Any,
+    file_upload_id: str | None,
+) -> bool:
+    """Attempt to match and append item to an existing database page."""
+    if page_cache is not None and target_id in page_cache:
+        existing_pages = page_cache[target_id]
+    else:
+        existing_pages = fetch_existing_database_pages(notion_client, target_id)
+        if page_cache is not None:
+            page_cache[target_id] = existing_pages
+
+    matched_page_id = match_existing_page(item, existing_pages, llm=llm)
+    if not matched_page_id:
+        return False
+
+    blocks = build_page_append_section_blocks(item, file_upload_id=file_upload_id)
+    notion_client.blocks.children.append(
+        block_id=matched_page_id,
+        children=blocks,
+    )
+    _mark_item_synced(item, file_upload_id)
+    return True
+
+
+def _sync_to_database(
+    item: ScreenshotItem,
+    notion_client: Any,
+    target_id: str,
+    schema_cache: dict[str, Any] | None,
+    page_cache: dict[str, list[dict[str, str]]] | None,
+    file_upload_id: str | None,
+    consolidate_pages: bool,
+    llm: Any,
+    reasoning_llm: Any,
+    fallback_reasoning_llm: Any,
+    raise_on_error: bool,
+) -> bool:
+    """Synchronize an item to a Notion database target."""
+    if reasoning_llm is not None:
+        return _sync_via_react_agent(
+            item=item,
+            notion_client=notion_client,
+            target_id=target_id,
+            schema_cache=schema_cache,
+            file_upload_id=file_upload_id,
+            reasoning_llm=reasoning_llm,
+            fallback_reasoning_llm=fallback_reasoning_llm,
+            raise_on_error=raise_on_error,
+        )
+
+    if consolidate_pages and _consolidate_to_existing_page(
+        item=item,
+        notion_client=notion_client,
+        target_id=target_id,
+        page_cache=page_cache,
+        llm=llm,
+        file_upload_id=file_upload_id,
+    ):
+        return True
+
+    return _create_database_page(
+        item=item,
+        notion_client=notion_client,
+        db_id=target_id,
+        schema_cache=schema_cache,
+        page_cache=page_cache,
+        file_upload_id=file_upload_id,
+    )
+
+
+def _sync_to_page(
+    item: ScreenshotItem,
+    notion_client: Any,
+    target_id: str,
+    schema_cache: dict[str, Any] | None,
+    page_cache: dict[str, list[dict[str, str]]] | None,
+    file_upload_id: str | None,
+) -> bool:
+    """Append item blocks to a Notion page, falling back to database creation if needed."""
+    try:
+        blocks = build_page_append_blocks(item, file_upload_id=file_upload_id)
+        notion_client.blocks.children.append(
+            block_id=target_id,
+            children=blocks,
+        )
+        _mark_item_synced(item, file_upload_id)
+        return True
+    except Exception as page_err:
+        err_msg = str(page_err).lower()
+        # If target is actually a database or block does not support child blocks, fall back to database creation
+        if "database" in err_msg or "does not support children" in err_msg:
+            return _create_database_page(
+                item=item,
+                notion_client=notion_client,
+                db_id=target_id,
+                schema_cache=schema_cache,
+                page_cache=page_cache,
+                file_upload_id=file_upload_id,
+            )
+        raise page_err
+
+
+def _sync_to_legacy_page(
+    item: ScreenshotItem,
+    notion_client: Any,
+    target_id: str,
+    file_upload_id: str | None,
+) -> bool:
+    """Create a child page under a legacy parent page."""
+    title_text = item.title.strip() if item.title else item.filename
+    children: list[dict[str, Any]] = [
+        {
+            "object": "block",
+            "type": "heading_2",
+            "heading_2": {
+                "rich_text": [{"type": "text", "text": {"content": title_text}}],
+            },
+        },
+        {
+            "object": "block",
+            "type": "paragraph",
+            "paragraph": {
+                "rich_text": [
+                    {
+                        "type": "text",
+                        "text": {"content": f"Rationale: {item.rationale or 'N/A'}"},
+                    }
+                ],
+            },
+        },
+    ]
+    if file_upload_id and is_valid_uuid(file_upload_id):
+        children.append(
+            {
+                "object": "block",
+                "type": "image",
+                "image": {
+                    "type": "file_upload",
+                    "file_upload": {"id": file_upload_id.strip()},
+                },
+            }
+        )
+    notion_client.pages.create(
+        parent={"page_id": target_id},
+        properties={"title": [{"type": "text", "text": {"content": title_text}}]},
+        children=children,
+    )
+    _mark_item_synced(item, file_upload_id)
+    return True
+
+
 def sync_screenshot_to_notion(
     item: ScreenshotItem,
     notion_client: Any,
@@ -604,11 +834,7 @@ def sync_screenshot_to_notion(
     Automatically adapts between page appending and database creation if target is a database.
     Uploads screenshot image and consolidates into existing database pages when appropriate.
     """
-    if notion_client is None:
-        item.is_synced = False
-        return False
-
-    if item.classification == "LOCAL_KEEP":
+    if notion_client is None or item.classification == "LOCAL_KEEP":
         item.is_synced = False
         return False
 
@@ -618,153 +844,43 @@ def sync_screenshot_to_notion(
         database_id=database_id,
         parent_page_id=parent_page_id,
     )
-
     if not target_id:
         item.is_synced = False
         return False
 
-    title_text = item.title.strip() if item.title else item.filename
-
-    # Upload screenshot image
     file_upload_id = upload_screenshot_to_notion(notion_client, item.path)
-
-    def _create_database_page(db_id: str) -> bool:
-        schema = schema_cache.get(db_id) if schema_cache is not None else None
-        if schema is None:
-            schema = introspect_database_schema(notion_client, db_id)
-            if schema_cache is not None:
-                schema_cache[db_id] = schema
-        payload = build_database_page_payload(item, db_id, schema, file_upload_id=file_upload_id)
-        created_page = notion_client.pages.create(**payload)
-        if page_cache is not None and isinstance(created_page, dict):
-            created_id = created_page.get("id")
-            if created_id:
-                page_cache.setdefault(db_id, []).append({"id": created_id, "title": title_text})
-        item.is_synced = True
-        if file_upload_id and is_valid_uuid(file_upload_id):
-            item.image_synced = True
-        return True
 
     try:
         if target_type == "database":
-            if reasoning_llm is not None:
-                from deskpilot.agent_tasks.screenshot_agent.react_agent import run_react_consolidation_agent
-
-                schema = schema_cache.get(target_id) if schema_cache is not None else None
-                if schema is None:
-                    schema = introspect_database_schema(notion_client, target_id)
-                    if schema_cache is not None:
-                        schema_cache[target_id] = schema
-
-                react_res = run_react_consolidation_agent(
-                    item=item,
-                    notion_client=notion_client,
-                    database_id=target_id,
-                    schema=schema,
-                    llm=reasoning_llm,
-                    fallback_llm=fallback_reasoning_llm,
-                    file_upload_id=file_upload_id or "",
-                )
-                if react_res.get("synced"):
-                    item.is_synced = True
-                    return True
-                else:
-                    item.is_synced = False
-                    if raise_on_error and react_res.get("error"):
-                        raise RuntimeError(react_res.get("error"))
-                    return False
-
-            if consolidate_pages:
-                if page_cache is not None and target_id in page_cache:
-                    existing_pages = page_cache[target_id]
-                else:
-                    existing_pages = fetch_existing_database_pages(notion_client, target_id)
-                    if page_cache is not None:
-                        page_cache[target_id] = existing_pages
-
-                matched_page_id = match_existing_page(item, existing_pages, llm=llm)
-                if matched_page_id:
-                    blocks = build_page_append_section_blocks(item, file_upload_id=file_upload_id)
-                    notion_client.blocks.children.append(
-                        block_id=matched_page_id,
-                        children=blocks,
-                    )
-                    item.is_synced = True
-                    if file_upload_id and is_valid_uuid(file_upload_id):
-                        item.image_synced = True
-                    return True
-
-            return _create_database_page(target_id)
-
-        elif target_type == "page":
-            try:
-                blocks = build_page_append_blocks(item, file_upload_id=file_upload_id)
-                notion_client.blocks.children.append(
-                    block_id=target_id,
-                    children=blocks,
-                )
-                item.is_synced = True
-                if file_upload_id and is_valid_uuid(file_upload_id):
-                    item.image_synced = True
-                return True
-            except Exception as page_err:
-                err_msg = str(page_err).lower()
-                # If target is actually a database or block does not support child blocks, fall back to database creation
-                if "database" in err_msg or "does not support children" in err_msg:
-                    return _create_database_page(target_id)
-                raise page_err
-
-        elif target_type == "legacy_page":
-            parent = {"page_id": target_id}
-            properties = {
-                "title": [{"type": "text", "text": {"content": title_text}}],
-            }
-            children = [
-                {
-                    "object": "block",
-                    "type": "heading_2",
-                    "heading_2": {
-                        "rich_text": [{"type": "text", "text": {"content": title_text}}],
-                    },
-                },
-                {
-                    "object": "block",
-                    "type": "paragraph",
-                    "paragraph": {
-                        "rich_text": [
-                            {
-                                "type": "text",
-                                "text": {
-                                    "content": (
-                                        f"Rationale: {item.rationale or 'N/A'}"
-                                    )
-                                },
-                            }
-                        ],
-                    },
-                },
-            ]
-            if file_upload_id and is_valid_uuid(file_upload_id):
-                children.append(
-                    {
-                        "object": "block",
-                        "type": "image",
-                        "image": {
-                            "type": "file_upload",
-                            "file_upload": {"id": file_upload_id.strip()},
-                        },
-                    }
-                )
-            notion_client.pages.create(
-                parent=parent,
-                properties=properties,
-                children=children,
+            return _sync_to_database(
+                item=item,
+                notion_client=notion_client,
+                target_id=target_id,
+                schema_cache=schema_cache,
+                page_cache=page_cache,
+                file_upload_id=file_upload_id,
+                consolidate_pages=consolidate_pages,
+                llm=llm,
+                reasoning_llm=reasoning_llm,
+                fallback_reasoning_llm=fallback_reasoning_llm,
+                raise_on_error=raise_on_error,
             )
-            item.is_synced = True
-            if file_upload_id and is_valid_uuid(file_upload_id):
-                item.image_synced = True
-            return True
-
+        if target_type == "page":
+            return _sync_to_page(
+                item=item,
+                notion_client=notion_client,
+                target_id=target_id,
+                schema_cache=schema_cache,
+                page_cache=page_cache,
+                file_upload_id=file_upload_id,
+            )
+        if target_type == "legacy_page":
+            return _sync_to_legacy_page(
+                item=item,
+                notion_client=notion_client,
+                target_id=target_id,
+                file_upload_id=file_upload_id,
+            )
     except Exception as exc:
         item.is_synced = False
         if raise_on_error:
@@ -773,6 +889,177 @@ def sync_screenshot_to_notion(
 
     item.is_synced = False
     return False
+
+
+def _is_auth_error(err_text: str) -> bool:
+    """Return True if an error message indicates a Notion authorization failure."""
+    return any(k in err_text for k in ("unauthorized", "401", "invalid_token", "restricted_service"))
+
+
+def _is_not_found_error(err_text: str) -> bool:
+    """Return True if an error message indicates a missing or invalid Notion target."""
+    return any(k in err_text for k in ("object_not_found", "404", "could not find", "validation_error"))
+
+
+def _update_destination_target(
+    classification: str,
+    new_target: str,
+    current_database_id: str,
+    current_destinations: ScreenshotDestinationsConfig | None,
+) -> str:
+    """Apply a user-supplied target ID to the appropriate destination config field."""
+    if classification == "WORK_NOTES":
+        if current_destinations is not None:
+            current_destinations.work_notes_database_id = new_target
+        return new_target
+    if current_destinations is not None:
+        if classification == "DUE_DILIGENCE":
+            current_destinations.due_diligence_page_id = new_target
+        elif classification == "BRAINSTORM":
+            current_destinations.brainstorm_page_id = new_target
+        return current_database_id
+    return new_target
+
+
+def _attempt_interactive_recovery(
+    item: ScreenshotItem,
+    target_id: str,
+    sync_err: Exception,
+    prompt_func: Any,
+    print_fn: Any,
+    current_notion_client: Any,
+    current_database_id: str,
+    current_destinations: ScreenshotDestinationsConfig | None,
+    schema_cache: dict[str, Any],
+) -> tuple[bool, bool, Any, str, str | None]:
+    """Prompt the user to recover from 401/404 Notion errors.
+
+    Returns (should_retry, skip_all, notion_client, database_id, error_message).
+    """
+    err_text = str(sync_err).lower()
+    is_unauth = _is_auth_error(err_text)
+    is_not_found = _is_not_found_error(err_text)
+    if not (is_unauth or is_not_found):
+        return False, False, current_notion_client, current_database_id, None
+
+    if is_unauth:
+        print_fn(f"Failed to send {item.filename} to Notion: Invalid or unauthorized Notion API token.")
+        new_token = prompt_func(
+            "Enter corrected Notion API token (or press Enter to finish without passing to Notion): "
+        ).strip()
+        if not new_token:
+            item.is_synced = False
+            return (
+                False,
+                True,
+                current_notion_client,
+                current_database_id,
+                f"Skipped Notion sync for {item.filename} (finished without passing to Notion).",
+            )
+        try:
+            from notion_client import Client
+
+            new_client = Client(auth=new_token)
+            schema_cache.clear()
+            return True, False, new_client, current_database_id, None
+        except Exception as init_err:
+            return (
+                False,
+                False,
+                current_notion_client,
+                current_database_id,
+                f"Failed to initialize Notion client with new token: {init_err}",
+            )
+
+    print_fn(f"Failed to send {item.filename} to Notion target {target_id}: Target not found or no access.")
+    new_target = prompt_func(
+        f"Check if the key is correct or enter the correct database/page ID for {item.classification} (press Enter to finish without passing to Notion): "
+    ).strip()
+    if not new_target:
+        item.is_synced = False
+        return (
+            False,
+            True,
+            current_notion_client,
+            current_database_id,
+            f"Skipped Notion sync for {item.filename} (finished without passing to Notion).",
+        )
+
+    updated_db_id = _update_destination_target(
+        item.classification, new_target, current_database_id, current_destinations
+    )
+    schema_cache.clear()
+    return True, False, current_notion_client, updated_db_id, None
+
+
+def _sync_single_approved_item(
+    item: ScreenshotItem,
+    target_id: str,
+    current_notion_client: Any,
+    current_parent_page_id: str,
+    current_database_id: str,
+    current_destinations: ScreenshotDestinationsConfig | None,
+    schema_cache: dict[str, Any],
+    page_cache: dict[str, list[dict[str, str]]],
+    prompt_func: Any,
+    print_fn: Any,
+    llm: Any,
+    consolidate_pages: bool,
+    reasoning_llm: Any,
+    fallback_reasoning_llm: Any,
+) -> tuple[bool, bool, Any, str, str | None]:
+    """Sync one approved item with optional interactive recovery on first failure.
+
+    Returns (synced, skip_all, notion_client, database_id, error_message).
+    """
+    max_attempts = 2 if callable(prompt_func) else 1
+    for attempt in range(max_attempts):
+        try:
+            success = sync_screenshot_to_notion(
+                item=item,
+                notion_client=current_notion_client,
+                parent_page_id=current_parent_page_id,
+                database_id=current_database_id,
+                destinations=current_destinations,
+                schema_cache=schema_cache,
+                raise_on_error=True,
+                llm=llm,
+                page_cache=page_cache,
+                consolidate_pages=consolidate_pages,
+                reasoning_llm=reasoning_llm,
+                fallback_reasoning_llm=fallback_reasoning_llm,
+            )
+            if success:
+                return True, False, current_notion_client, current_database_id, None
+            return False, False, current_notion_client, current_database_id, (
+                f"Failed to sync {item.filename} to Notion target {target_id}"
+            )
+        except Exception as sync_err:
+            if attempt == 0 and callable(prompt_func):
+                should_retry, skip_all, current_notion_client, current_database_id, recovery_err = (
+                    _attempt_interactive_recovery(
+                        item=item,
+                        target_id=target_id,
+                        sync_err=sync_err,
+                        prompt_func=prompt_func,
+                        print_fn=print_fn,
+                        current_notion_client=current_notion_client,
+                        current_database_id=current_database_id,
+                        current_destinations=current_destinations,
+                        schema_cache=schema_cache,
+                    )
+                )
+                if should_retry:
+                    continue
+                if skip_all or recovery_err:
+                    return False, skip_all, current_notion_client, current_database_id, recovery_err
+
+            item.is_synced = False
+            return False, False, current_notion_client, current_database_id, (
+                f"Failed to sync {item.filename} to Notion target {target_id}: {sync_err}"
+            )
+
+    return False, False, current_notion_client, current_database_id, None
 
 
 def sync_approved_items(
@@ -809,106 +1096,50 @@ def sync_approved_items(
     if current_notion_client is None:
         return 0, ["Notion client is not configured or disabled"]
 
-    def _print(msg: str) -> None:
-        if callable(console_print):
-            console_print(msg)
-        else:
-            print(msg)
+    print_fn = console_print if callable(console_print) else print
 
     for item in items:
         if skip_all_remaining_notion:
             item.is_synced = False
             continue
 
-        if item.classification in SYNCABLE_CLASSIFICATIONS and item.cluster_tag in approved_cluster_keys:
-            target_id, _ = resolve_destination(
-                classification=item.classification,
-                destinations=current_destinations,
-                database_id=current_database_id,
-                parent_page_id=current_parent_page_id,
-            )
-            if not target_id:
-                item.is_synced = False
-                errors.append(f"Destination ID not configured for category {item.classification}")
-                continue
-
-            max_attempts = 2 if callable(prompt_func) else 1
-            for attempt in range(max_attempts):
-                try:
-                    success = sync_screenshot_to_notion(
-                        item=item,
-                        notion_client=current_notion_client,
-                        parent_page_id=current_parent_page_id,
-                        database_id=current_database_id,
-                        destinations=current_destinations,
-                        schema_cache=schema_cache,
-                        raise_on_error=True,
-                        llm=llm,
-                        page_cache=page_cache,
-                        consolidate_pages=consolidate_pages,
-                        reasoning_llm=reasoning_llm,
-                        fallback_reasoning_llm=fallback_reasoning_llm,
-                    )
-                    if success:
-                        synced_count += 1
-                        break
-                    else:
-                        errors.append(f"Failed to sync {item.filename} to Notion target {target_id}")
-                        break
-                except Exception as sync_err:
-                    err_text = str(sync_err).lower()
-                    is_unauth = any(k in err_text for k in ("unauthorized", "401", "invalid_token", "restricted_service"))
-                    is_not_found = any(k in err_text for k in ("object_not_found", "404", "could not find", "validation_error"))
-
-                    if attempt == 0 and callable(prompt_func) and (is_unauth or is_not_found):
-                        if is_unauth:
-                            _print(f"Failed to send {item.filename} to Notion: Invalid or unauthorized Notion API token.")
-                            new_token = prompt_func(
-                                "Enter corrected Notion API token (or press Enter to finish without passing to Notion): "
-                            ).strip()
-                            if new_token:
-                                try:
-                                    from notion_client import Client
-                                    current_notion_client = Client(auth=new_token)
-                                    schema_cache.clear()
-                                    continue
-                                except Exception as init_err:
-                                    errors.append(f"Failed to initialize Notion client with new token: {init_err}")
-                            else:
-                                item.is_synced = False
-                                errors.append(f"Skipped Notion sync for {item.filename} (finished without passing to Notion).")
-                                skip_all_remaining_notion = True
-                                break
-                        elif is_not_found:
-                            _print(f"Failed to send {item.filename} to Notion target {target_id}: Target not found or no access.")
-                            new_target = prompt_func(
-                                f"Check if the key is correct or enter the correct database/page ID for {item.classification} (press Enter to finish without passing to Notion): "
-                            ).strip()
-                            if new_target:
-                                if item.classification == "WORK_NOTES":
-                                    current_database_id = new_target
-                                    if current_destinations is not None:
-                                        current_destinations.work_notes_database_id = new_target
-                                elif current_destinations is not None:
-                                    if item.classification == "DUE_DILIGENCE":
-                                        current_destinations.due_diligence_page_id = new_target
-                                    elif item.classification == "BRAINSTORM":
-                                        current_destinations.brainstorm_page_id = new_target
-                                else:
-                                    current_database_id = new_target
-                                schema_cache.clear()
-                                continue
-                            else:
-                                item.is_synced = False
-                                errors.append(f"Skipped Notion sync for {item.filename} (finished without passing to Notion).")
-                                skip_all_remaining_notion = True
-                                break
-
-                    item.is_synced = False
-                    errors.append(f"Failed to sync {item.filename} to Notion target {target_id}: {sync_err}")
-                    break
-        else:
+        if not (item.classification in SYNCABLE_CLASSIFICATIONS and item.cluster_tag in approved_cluster_keys):
             item.is_synced = False
+            continue
+
+        target_id, _ = resolve_destination(
+            classification=item.classification,
+            destinations=current_destinations,
+            database_id=current_database_id,
+            parent_page_id=current_parent_page_id,
+        )
+        if not target_id:
+            item.is_synced = False
+            errors.append(f"Destination ID not configured for category {item.classification}")
+            continue
+
+        synced, skip_all, current_notion_client, current_database_id, err_msg = _sync_single_approved_item(
+            item=item,
+            target_id=target_id,
+            current_notion_client=current_notion_client,
+            current_parent_page_id=current_parent_page_id,
+            current_database_id=current_database_id,
+            current_destinations=current_destinations,
+            schema_cache=schema_cache,
+            page_cache=page_cache,
+            prompt_func=prompt_func,
+            print_fn=print_fn,
+            llm=llm,
+            consolidate_pages=consolidate_pages,
+            reasoning_llm=reasoning_llm,
+            fallback_reasoning_llm=fallback_reasoning_llm,
+        )
+        if synced:
+            synced_count += 1
+        if skip_all:
+            skip_all_remaining_notion = True
+        if err_msg:
+            errors.append(err_msg)
 
     return synced_count, errors
 
