@@ -64,6 +64,15 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.agentStatus = fmt.Sprintf("SystemCare: %s %d files (%s)",
 			verb, m.systemCareRes.FilesCleaned, boot.FormatBytes(m.systemCareRes.BytesFreed))
+	case monthlySystemCareDoneMsg:
+		if msg.ran {
+			m.systemCareDone = true
+			m.systemCareRes = msg.res
+			if msg.res.FilesCleaned > 0 {
+				m.agentStatus = fmt.Sprintf("Monthly SystemCare: cleaned %d files (%s)",
+					msg.res.FilesCleaned, boot.FormatBytes(msg.res.BytesFreed))
+			}
+		}
 	case bookmarkDoneMsg:
 		m.bookmarksBusy = false
 		m.bookmarksDone = true

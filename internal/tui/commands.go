@@ -16,6 +16,10 @@ import (
 type tempDoneMsg boot.TempCleanResult
 type calendarDoneMsg boot.CalendarResult
 type systemCareDoneMsg boot.SystemCareResult
+type monthlySystemCareDoneMsg struct {
+	res boot.SystemCareResult
+	ran bool
+}
 type wingetDoneMsg boot.WingetResult
 type newsDoneMsg boot.NewsResult
 type voiceDoneMsg struct {
@@ -51,8 +55,30 @@ func (m Model) runCalendarCmd() tea.Cmd {
 
 func (m Model) runSystemCareCmd() tea.Cmd {
 	dryRun := m.dryRun
+	storageCfg := m.cfg.Storage
 	return func() tea.Msg {
-		return systemCareDoneMsg(boot.RunSystemCareDeepClean(context.Background(), dryRun))
+		res := boot.RunSystemCareDeepClean(context.Background(), dryRun)
+		if !dryRun && storageCfg.Enabled {
+			_ = boot.RecordMonthlySystemCareRunAtPath(storageCfg.DbPath)
+		}
+		return systemCareDoneMsg(res)
+	}
+}
+
+func (m Model) runMonthlySystemCareCmd() tea.Cmd {
+	dryRun := m.dryRun
+	storageCfg := m.cfg.Storage
+	return func() tea.Msg {
+		if !storageCfg.Enabled {
+			return monthlySystemCareDoneMsg{}
+		}
+		res, ran, _ := boot.RunMonthlySystemCareIfDue(
+			context.Background(),
+			storageCfg.DbPath,
+			boot.MonthlySystemCareCadenceDays,
+			dryRun,
+		)
+		return monthlySystemCareDoneMsg{res: res, ran: ran}
 	}
 }
 

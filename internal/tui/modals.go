@@ -448,8 +448,8 @@ func (m Model) renderSystemCareModal(w, h int, bgCanvas, bgCard, borderCol, gold
 	sp := lipgloss.NewStyle().Background(bgCard).Render(" ")
 
 	var lines []string
-	lines = append(lines, titleStyle.Render("3-in-1 SystemCare Deep Clean"))
-	lines = append(lines, mutedStyle.Render("Dev caches (npm, pip, uv), memory dumps & browser caches"))
+	lines = append(lines, titleStyle.Render("SystemCare Deep Clean"))
+	lines = append(lines, mutedStyle.Render("Dev, browser, app & shader caches, logs & dumps"))
 	lines = append(lines, mutedStyle.Render(strings.Repeat("─", modalW-6)))
 
 	if m.systemCareBusy {

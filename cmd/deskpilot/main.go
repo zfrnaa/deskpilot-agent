@@ -65,12 +65,26 @@ func runHeadless(cfg *config.Config, loadedPath string, dryRun, langsmithActive 
 	var (
 		wg        sync.WaitGroup
 		tempRes   boot.TempCleanResult
+		careRes   boot.SystemCareResult
+		careRan   bool
 		wingetRes boot.WingetResult
 		newsRes   boot.NewsResult
 		calRes    boot.CalendarResult
 	)
 
 	wg.Add(4)
+	if cfg.Storage.Enabled {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			careRes, careRan, _ = boot.RunMonthlySystemCareIfDue(
+				context.Background(),
+				cfg.Storage.DbPath,
+				boot.MonthlySystemCareCadenceDays,
+				dryRun,
+			)
+		}()
+	}
 	go func() {
 		defer wg.Done()
 		tempRes = boot.RunTempCleaner(cfg.TempCleaner, dryRun)
@@ -90,6 +104,9 @@ func runHeadless(cfg *config.Config, loadedPath string, dryRun, langsmithActive 
 	wg.Wait()
 
 	fmt.Printf("[TEMP]   %d files (%s) in %dms\n", tempRes.FilesRemoved, boot.FormatBytes(tempRes.BytesFreed), tempRes.Duration.Milliseconds())
+	if careRan {
+		fmt.Printf("[CARE]   %d files (%s) in %dms\n", careRes.FilesCleaned, boot.FormatBytes(careRes.BytesFreed), careRes.Duration.Milliseconds())
+	}
 	if wingetRes.Err != nil {
 		fmt.Printf("[WINGET] error: %v\n", wingetRes.Err)
 	} else {

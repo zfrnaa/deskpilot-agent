@@ -90,7 +90,7 @@ type paletteCmd struct {
 
 var allPaletteCommands = []paletteCmd{
 	{Key: "u", Title: "Winget Package Inspector & Upgrader", Desc: "Inspect changelogs and upgrade packages"},
-	{Key: "c", Title: "3-in-1 SystemCare Deep Clean", Desc: "Clean dev caches (npm, pip, uv) & dumps"},
+	{Key: "c", Title: "SystemCare Deep Clean", Desc: "Clean dev, browser, app & shader caches, logs & dumps"},
 	{Key: "1", Title: "Smart Screenshot Sorter", Desc: "Classify & organize screenshots semantically"},
 	{Key: "2", Title: "Downloads Hygiene", Desc: "Categorize top-level Downloads & flag stale files"},
 	{Key: "3", Title: "Bookmarks Cleaning", Desc: "Remove duplicate URLs & clean messy bookmark titles"},
@@ -123,6 +123,7 @@ func (m Model) Init() tea.Cmd {
 	cmds := []tea.Cmd{
 		tickCmd(),
 		m.runTempCmd(),
+		m.runMonthlySystemCareCmd(),
 		m.runWingetCmd(),
 		m.runNewsCmd(),
 	}
