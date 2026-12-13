@@ -41,6 +41,7 @@ func LoadDotEnv() {
 
 type Config struct {
 	TempCleaner TempCleanerConfig `yaml:"temp_cleaner"`
+	Storage     StorageConfig     `yaml:"storage"`
 	Calendar    CalendarConfig    `yaml:"calendar"`
 	Screenshots ScreenshotsConfig `yaml:"screenshots"`
 	Downloads   DownloadsConfig   `yaml:"downloads"`
@@ -49,6 +50,11 @@ type Config struct {
 	Winget      WingetConfig      `yaml:"winget"`
 	News        NewsConfig        `yaml:"news"`
 	Voice       VoiceConfig       `yaml:"voice"`
+}
+
+type StorageConfig struct {
+	Enabled bool   `yaml:"enabled"`
+	DbPath  string `yaml:"db_path"`
 }
 
 type ScreenshotsConfig struct {
@@ -112,6 +118,10 @@ func Default() *Config {
 			Enabled:     true,
 			MaxAgeHours: 24,
 		},
+		Storage: StorageConfig{
+			Enabled: true,
+			DbPath:  defaultStoragePath(),
+		},
 		Winget: WingetConfig{
 			Enabled:        true,
 			TimeoutSecs:    15,
@@ -126,6 +136,25 @@ func Default() *Config {
 			Speed:     1.0,
 		},
 	}
+}
+
+func defaultStoragePath() string {
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		return filepath.Join(home, ".deskpilot", "storage.db")
+	}
+	return "storage.db"
+}
+
+func expandHomePath(p string) string {
+	if p == "" {
+		return defaultStoragePath()
+	}
+	if strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`) {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			return filepath.Join(home, p[2:])
+		}
+	}
+	return p
 }
 
 // Load searches for config.yaml in the current directory or parent directory.
@@ -154,6 +183,7 @@ func Load(explicitPath string) (*Config, string, error) {
 			if cfg.Voice.PiperPath == "" {
 				cfg.Voice.PiperPath = "piper.exe"
 			}
+			cfg.Storage.DbPath = expandHomePath(cfg.Storage.DbPath)
 			return cfg, p, nil
 		}
 	}
