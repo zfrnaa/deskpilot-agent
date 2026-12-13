@@ -19,7 +19,8 @@ type TempCleanResult struct {
 	Err          error
 }
 
-// RunTempCleaner removes files in %TEMP% older than cfg.MaxAgeHours.
+// RunTempCleaner recursively removes files in %TEMP% older than cfg.MaxAgeHours
+// and prunes empty subdirectories that are also older than cfg.MaxAgeHours.
 // If dryRun is true, it only counts eligible files without deleting them.
 func RunTempCleaner(cfg config.TempCleanerConfig, dryRun bool) TempCleanResult {
 	start := time.Now()
@@ -36,38 +37,64 @@ func RunTempCleaner(cfg config.TempCleanerConfig, dryRun bool) TempCleanResult {
 	}
 	res.TargetDir = target
 
-	entries, err := os.ReadDir(target)
-	if err != nil {
+	if _, err := os.Stat(target); err != nil {
 		res.Err = err
 		res.Duration = time.Since(start)
 		return res
 	}
 
 	cutoff := time.Now().Add(-time.Duration(cfg.MaxAgeHours * float64(time.Hour)))
-	for _, entry := range entries {
-		if entry.IsDir() {
-			continue
-		}
-		info, err := entry.Info()
+	type subdirEntry struct {
+		path    string
+		modTime time.Time
+	}
+	var subdirs []subdirEntry
+
+	_ = filepath.WalkDir(target, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
 			res.Skipped++
-			continue
+			return nil
+		}
+		if d.IsDir() {
+			if path != target {
+				if info, err := d.Info(); err == nil {
+					subdirs = append(subdirs, subdirEntry{path: path, modTime: info.ModTime()})
+				}
+			}
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil {
+			res.Skipped++
+			return nil
 		}
 		if info.ModTime().After(cutoff) {
-			continue
+			return nil
 		}
-		fullPath := filepath.Join(target, entry.Name())
 		if dryRun {
 			res.FilesRemoved++
 			res.BytesFreed += info.Size()
-			continue
+			return nil
 		}
-		if err := os.Remove(fullPath); err != nil {
+		if err := os.Remove(path); err != nil {
 			res.Skipped++
-			continue
+			return nil
 		}
 		res.FilesRemoved++
 		res.BytesFreed += info.Size()
+		return nil
+	})
+
+	if !dryRun {
+		// Remove empty subdirectories bottom-up if their pre-cleanup ModTime was older than cutoff.
+		for i := len(subdirs) - 1; i >= 0; i-- {
+			dir := subdirs[i]
+			if dir.modTime.After(cutoff) {
+				continue
+			}
+			// os.Remove only removes empty directories; non-empty or locked dirs are safely skipped.
+			_ = os.Remove(dir.path)
+		}
 	}
 
 	res.Duration = time.Since(start)
