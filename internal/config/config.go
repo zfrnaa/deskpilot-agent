@@ -100,7 +100,10 @@ type WingetConfig struct {
 }
 
 type NewsConfig struct {
-	Enabled bool `yaml:"enabled"`
+	Enabled         bool   `yaml:"enabled"`
+	SourcesPath     string `yaml:"sources_path"`
+	CacheDbPath     string `yaml:"cache_db_path"`
+	CacheTTLMinutes int    `yaml:"cache_ttl_minutes"`
 }
 
 type VoiceConfig struct {

@@ -1,0 +1,20 @@
+{
+  "max_total": 6,
+  "sources": [
+    {
+      "topic": "Tech",
+      "url": "https://news.google.com/rss/search?q=technology+AI+when:1d\u0026hl=en-US\u0026gl=US\u0026ceid=US:en",
+      "max_items": 2
+    },
+    {
+      "topic": "Malaysia",
+      "url": "https://news.google.com/rss/search?q=Malaysia+when:1d\u0026hl=en-MY\u0026gl=MY\u0026ceid=MY:en",
+      "max_items": 2
+    },
+    {
+      "topic": "Music",
+      "url": "https://news.google.com/rss/search?q=K-Pop+OR+concerts+when:2d\u0026hl=en-US\u0026gl=US\u0026ceid=US:en",
+      "max_items": 2
+    }
+  ]
+}
